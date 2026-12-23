@@ -3675,7 +3675,6 @@ dependencies = [
  "eyre",
  "futures",
  "indicatif",
- "itertools 0.14.0",
  "mimalloc",
  "opendal",
  "rsync-core",

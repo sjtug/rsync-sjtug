@@ -5,11 +5,12 @@ mod db_required {
     use sqlx::types::chrono::Utc;
     use sqlx::{Acquire, PgPool, Postgres};
 
-    use crate::pg::mark_stale;
+    use crate::pg::{hashes_to_remove_batch, mark_stale, remove_revisions};
+    use rsync_core::metadata::Metadata;
     use rsync_core::pg::{
         RevisionStatus, change_revision_status, create_revision, ensure_repository,
     };
-    use rsync_core::tests::generate_random_namespace;
+    use rsync_core::tests::{generate_random_namespace, insert_to_revision};
 
     async fn create_rev_live<'a>(
         namespace: &'a str,
@@ -142,5 +143,73 @@ WHERE repository in (SELECT id FROM repositories WHERE name = $1)
             mark_stale(&namespace, live, partial, &pool).await.unwrap();
             assert_revs(&revs, expected, &namespace, &pool).await;
         }
+    }
+
+    #[sqlx::test(migrations = "../tests/migrations")]
+    async fn resumes_collection_without_deleting_retained_hashes(pool: PgPool) {
+        use RevisionStatus::*;
+        use std::time::UNIX_EPOCH;
+
+        let ns = generate_random_namespace();
+        ensure_repository(&ns, &pool).await.unwrap();
+        let revs = create_by_plan(&[Stale, Live, Live, Partial], &ns, &pool).await;
+        let file = |name: &str, hash| {
+            (
+                name.as_bytes().to_vec(),
+                Metadata::regular(1, UNIX_EPOCH, [hash; 20]),
+            )
+        };
+        insert_to_revision(
+            revs[0],
+            &[file("a", 1), file("b", 2), file("c", 3), file("d", 3)],
+            &pool,
+        )
+        .await;
+        insert_to_revision(revs[1], &[file("old", 4)], &pool).await;
+        insert_to_revision(revs[2], &[file("live", 1)], &pool).await;
+        insert_to_revision(revs[3], &[file("partial", 2)], &pool).await;
+
+        // Simulate an interruption after marking, then after the first batch.
+        mark_stale(&ns, 1, 1, &pool).await.unwrap();
+        let plan = mark_stale(&ns, 1, 1, &pool).await.unwrap();
+        assert_eq!(plan.stale_revs, revs[..2]);
+        let batch = &plan.stale_revs[..1];
+        assert_eq!(
+            hashes_to_remove_batch(batch, &plan.keep_revs, &pool)
+                .await
+                .unwrap(),
+            [[3; 20]]
+        );
+        remove_revisions(batch, &pool).await.unwrap();
+
+        let plan = mark_stale(&ns, 1, 1, &pool).await.unwrap();
+        assert_eq!(plan.stale_revs, [revs[1]]);
+        assert_eq!(
+            hashes_to_remove_batch(&plan.stale_revs, &plan.keep_revs, &pool)
+                .await
+                .unwrap(),
+            [[4; 20]]
+        );
+        remove_revisions(&plan.stale_revs, &pool).await.unwrap();
+        assert_revs(&revs[2..], &[Live, Partial], &ns, &pool).await;
+    }
+
+    #[sqlx::test(migrations = "../tests/migrations")]
+    async fn marking_does_not_wait_for_an_unrelated_writer(pool: PgPool) {
+        let ns = generate_random_namespace();
+        let other = generate_random_namespace();
+        ensure_repository(&ns, &pool).await.unwrap();
+        ensure_repository(&other, &pool).await.unwrap();
+        let rev = create_rev_live(&ns, &pool).await;
+        let mut writer = pool.begin().await.unwrap();
+        create_rev_live(&other, &mut *writer).await;
+
+        let mut gc = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL lock_timeout = '1s'")
+            .execute(&mut *gc)
+            .await
+            .unwrap();
+        let plan = mark_stale(&ns, 0, 0, &mut *gc).await.unwrap();
+        assert_eq!(plan.stale_revs, [rev]);
     }
 }
