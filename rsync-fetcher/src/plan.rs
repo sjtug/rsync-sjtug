@@ -11,6 +11,32 @@ use sqlx::{Acquire, Error, FromRow, Postgres, Row};
 use tap::Tap;
 use tracing::{info, instrument};
 
+/// Return the latest live revision if the staged list matches its stored metadata.
+/// Like the regular transfer plan, this uses size and mtime rather than rehashing files.
+#[instrument(skip(db))]
+pub async fn matches_latest_live_revision<'a>(
+    namespace: &str,
+    db: impl Acquire<'a, Database = Postgres>,
+) -> Result<Option<i32>> {
+    let mut conn = db.acquire().await?;
+    let latest = sqlx::query_file!("../sqls/latest_live_revision.sql", namespace)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(live) = latest else {
+        return Ok(None);
+    };
+
+    let ns_table = namespace_as_table(namespace);
+    let matches: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(
+        include_str!("../../sqls/matches_live_revision.sql")
+            .replace("rsync_filelist", &format!("{ns_table}_fl")),
+    ))
+    .bind(live.revision)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(matches.then_some(live.revision))
+}
+
 /// Diff local and remote file list.
 ///
 /// Returns a list of files that need to be transferred, and count of rows copied from previous revisions.
@@ -178,8 +204,100 @@ mod tests {
         use rsync_core::tests::insert_to_revision;
 
         use crate::pg::{create_fl_table, insert_file_list_to_db};
-        use crate::plan::{TransferItem, diff_and_apply};
+        use crate::plan::{TransferItem, diff_and_apply, matches_latest_live_revision};
         use crate::rsync::file_list::FileEntry;
+
+        async fn matching_revision(
+            namespace: &str,
+            remote: &[FileEntry],
+            pool: &PgPool,
+        ) -> Option<i32> {
+            create_fl_table(namespace, pool).await.unwrap();
+            insert_file_list_to_db(namespace, remote, pool)
+                .await
+                .unwrap();
+            matches_latest_live_revision(namespace, pool).await.unwrap()
+        }
+
+        #[sqlx::test(migrations = "../tests/migrations")]
+        async fn only_skip_if_latest_live_matches(pool: PgPool) {
+            let ns = generate_random_namespace();
+            ensure_repository(&ns, &pool).await.unwrap();
+            let first = create_revision(&ns, RevisionStatus::Partial, &pool)
+                .await
+                .unwrap();
+            assert_eq!(matching_revision(&ns, &[], &pool).await, None);
+            change_revision_status(first, RevisionStatus::Live, Some(Utc::now()), &pool)
+                .await
+                .unwrap();
+            assert_eq!(matching_revision(&ns, &[], &pool).await, Some(first));
+
+            // A newer partial is not served; publishing it invalidates the old match.
+            let next = create_revision(&ns, RevisionStatus::Partial, &pool)
+                .await
+                .unwrap();
+            insert_to_revision(
+                next,
+                &[("a".into(), Metadata::regular(1, UNIX_EPOCH, [0; 20]))],
+                &pool,
+            )
+            .await;
+            assert_eq!(matching_revision(&ns, &[], &pool).await, Some(first));
+            change_revision_status(next, RevisionStatus::Live, Some(Utc::now()), &pool)
+                .await
+                .unwrap();
+            assert_eq!(matching_revision(&ns, &[], &pool).await, None);
+        }
+
+        #[sqlx::test(migrations = "../tests/migrations")]
+        async fn compare_supported_file_metadata_in_both_directions(pool: PgPool) {
+            let ns = generate_random_namespace();
+            ensure_repository(&ns, &pool).await.unwrap();
+            let rev = create_revision(&ns, RevisionStatus::Partial, &pool)
+                .await
+                .unwrap();
+            insert_to_revision(
+                rev,
+                &[
+                    ("a".into(), Metadata::regular(1, UNIX_EPOCH, [0; 20])),
+                    ("b".into(), Metadata::directory(2, UNIX_EPOCH)),
+                    ("c".into(), Metadata::symlink(1, UNIX_EPOCH, "a")),
+                ],
+                &pool,
+            )
+            .await;
+            change_revision_status(rev, RevisionStatus::Live, Some(Utc::now()), &pool)
+                .await
+                .unwrap();
+            let mut remote = vec![
+                FileEntry::regular("a".into(), 1, UNIX_EPOCH, 0),
+                FileEntry::directory("b".into(), 2, UNIX_EPOCH, 1),
+                FileEntry::symlink("c".into(), 1, "a".into(), UNIX_EPOCH, 2),
+            ];
+            assert_eq!(matching_revision(&ns, &remote, &pool).await, Some(rev));
+            assert_eq!(matching_revision(&ns, &remote[..2], &pool).await, None);
+
+            for replacement in [
+                FileEntry::regular("a".into(), 2, UNIX_EPOCH, 0),
+                FileEntry::regular("a".into(), 1, UNIX_EPOCH + Duration::from_secs(1), 0),
+                FileEntry::regular("b".into(), 2, UNIX_EPOCH, 1),
+                FileEntry::directory("b".into(), 3, UNIX_EPOCH, 1),
+                FileEntry::symlink("c".into(), 1, "b".into(), UNIX_EPOCH, 2),
+            ] {
+                let mut changed = remote.clone();
+                let idx = replacement.idx as usize;
+                changed[idx] = replacement;
+                assert_eq!(
+                    matching_revision(&ns, &changed, &pool).await,
+                    None,
+                    "{changed:?}"
+                );
+            }
+            remote.push(FileEntry::regular("d".into(), 1, UNIX_EPOCH, 3));
+            assert_eq!(matching_revision(&ns, &remote, &pool).await, None);
+            remote[3].mode = 0o010000; // FIFO: ignored by the transfer plan.
+            assert_eq!(matching_revision(&ns, &remote, &pool).await, Some(rev));
+        }
 
         async fn assert_entry_eq<'a>(
             source_revision: i32,

@@ -85,6 +85,10 @@ A revision can be in one of the following states:
 - **Partial** - a partial revision is a revision that is still being updated. It's not ready to be served yet.
 - **Stale** - a stale revision is a revision that is no longer in production, and is ready to be garbage collected.
 
+A successful fetch does not create a revision if the file list matches the latest live revision.
+The comparison uses the stored metadata above (except file hashes), not file contents or permissions.
+Use fetch logs rather than the latest revision timestamp to monitor successful polls.
+
 ## Migration
 
 ### Migration from v0.3.x to v0.4.x
