@@ -1,24 +1,25 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use eyre::{Context, Result};
+use eyre::{Context, Result, ensure};
 use opendal::Operator;
 use tempfile::TempDir;
-use tokio::io::BufReader;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{Semaphore, mpsc};
 
 use rsync_core::metadata::Metadata;
 
 use crate::consts::{BASIS_BUFFER_LIMIT, UPLOAD_CONN};
-use crate::rsync::TaskBuilders;
 use crate::rsync::downloader::Downloader;
 use crate::rsync::envelope::EnvelopeRead;
 use crate::rsync::file_list::FileEntry;
 use crate::rsync::generator::Generator;
 use crate::rsync::progress_display::ProgressDisplay;
 use crate::rsync::receiver::Receiver;
+use crate::rsync::stats::Stats;
 use crate::rsync::uploader::Uploader;
+use crate::rsync::{TaskBuilders, finalize};
 
 pub struct MuxConn {
     tx: OwnedWriteHalf,
@@ -37,6 +38,21 @@ impl MuxConn {
     pub async fn recv_file_list(&mut self) -> Result<Vec<FileEntry>> {
         self.rx.recv_file_list().await
     }
+
+    /// End both protocol 27 transfer phases without requesting files. Closing
+    /// the socket immediately after the file list looks like an aborted sync.
+    pub async fn finish_empty_transfer(mut self) -> Result<Stats> {
+        self.tx.write_i32_le(-1).await?;
+        self.tx.write_i32_le(-1).await?;
+        for _ in 0..2 {
+            ensure!(
+                self.rx.read_i32_le().await? == -1,
+                "unexpected file in empty transfer"
+            );
+        }
+        finalize(self.tx, self.rx).await
+    }
+
     pub fn into_task_builders(
         self,
         s3: Operator,

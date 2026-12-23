@@ -27,7 +27,7 @@ use rsync_core::s3::{S3Opts, build_operator};
 use crate::pg::{
     analyse_objects, create_fl_table, drop_fl_table, insert_file_list_to_db, update_parent_ids,
 };
-use crate::plan::diff_and_apply;
+use crate::plan::{diff_and_apply, matches_latest_live_revision};
 use crate::rsync::{TaskBuilders, finalize, start_handshake};
 use crate::utils::{flatten_err, plan_stat};
 
@@ -75,6 +75,19 @@ async fn main() -> Result<()> {
 
     info!("generating transfer plan.");
     ensure_repository(namespace, &mut db_conn).await?;
+    if let Some(live_rev) = matches_latest_live_revision(namespace, &mut db_conn).await? {
+        info!(
+            revision = live_rev,
+            "file list matches latest live revision; skipping no-op revision creation."
+        );
+        let stats = conn.finish_empty_transfer().await;
+        drop_fl_table(namespace, &mut db_conn).await?;
+        system_guard.unlock().await?;
+        ns_guard.unlock().await?;
+        let stats = stats?;
+        info!(?stats, "transfer stats");
+        return Ok(());
+    }
     let revision = create_revision(namespace, RevisionStatus::Partial, &mut db_conn).await?;
     // Run queries to
     // 1. diff files to be transferred
