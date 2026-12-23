@@ -9,9 +9,9 @@ use rsync_core::utils::ToHex;
 
 use crate::opts::Opts;
 
-const ITER_BATCH: usize = 1000;
+const ITER_BATCH: usize = 200;
 
-const DELETE_CONN: usize = 16;
+const DELETE_CONN: usize = 4;
 
 pub async fn bulk_delete_objs(op: &Operator, opts: &Opts, hashes: &[[u8; 20]]) -> Result<()> {
     let prefix = &opts.s3_prefix;

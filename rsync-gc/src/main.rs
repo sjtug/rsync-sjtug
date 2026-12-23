@@ -6,23 +6,27 @@
 )]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
 use eyre::Result;
+use opendal::layers::{RetryLayer, TimeoutLayer};
 use sqlx::PgPool;
 use tracing::info;
 
 use rsync_core::logging::{LogFormat, LogTarget};
 use rsync_core::logging::{init_color_eyre, init_logger};
 use rsync_core::pg_lock::PgLock;
-use rsync_core::s3::{S3Opts, build_operator};
+use rsync_core::s3::{S3Opts, build_operator_with_layers};
 
 use crate::opts::Opts;
-use crate::pg::{hashes_to_remove, mark_stale, remove_revisions};
+use crate::pg::{hashes_to_remove_batch, mark_stale, remove_revisions};
 use crate::s3::bulk_delete_objs;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+const STALE_REV_BATCH: usize = 8;
 
 mod opts;
 mod pg;
@@ -48,19 +52,31 @@ async fn main() -> Result<()> {
     let ns_lock = PgLock::new_exclusive(namespace);
     let ns_guard = ns_lock.lock(pool.acquire().await?).await?;
 
-    let op = build_operator(&S3Opts::from(&opts))?;
+    let op = build_operator_with_layers(
+        &S3Opts::from(&opts),
+        TimeoutLayer::new()
+            .with_timeout(Duration::from_secs(60))
+            .with_io_timeout(Duration::from_secs(60)),
+        RetryLayer::new().with_max_times(5).with_jitter(),
+    )?;
 
     info!("marking stale indices...");
-    let stale_revs = mark_stale(namespace, opts.keep, opts.partial, &*pool).await?;
-    info!(?stale_revs, "marked as stale");
+    let plan = mark_stale(namespace, opts.keep, opts.partial, &*pool).await?;
+    info!(
+        stale_count = plan.stale_revs.len(),
+        keep_count = plan.keep_revs.len(),
+        "stale revisions to collect"
+    );
 
-    info!("querying stale objects...");
-    let hashes = hashes_to_remove(namespace, &*pool).await?;
-
-    bulk_delete_objs(&op, &opts, &hashes).await?;
-    info!("deleted {} objects", hashes.len());
-
-    remove_revisions(&stale_revs, &*pool).await?;
+    for batch in plan.stale_revs.chunks(STALE_REV_BATCH) {
+        let hashes = hashes_to_remove_batch(batch, &plan.keep_revs, &*pool).await?;
+        if !hashes.is_empty() {
+            bulk_delete_objs(&op, &opts, &hashes).await?;
+        }
+        // Keep the metadata until deletion succeeds so a retry can find these keys.
+        remove_revisions(batch, &*pool).await?;
+        info!(?batch, deleted = hashes.len(), "collected stale revisions");
+    }
 
     system_guard.unlock().await?;
     ns_guard.unlock().await?;

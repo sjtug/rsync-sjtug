@@ -12,7 +12,6 @@ eyre = "0.6"
 futures = "0.3"
 mimalloc = "0.1"
 indicatif = "0.17"
-itertools = "0.14"
 opendal = { version = "0.52", default-features = false }
 rsync-core = { version = "0.1.0", path = "../rsync-core", features = [
   "s3",
@@ -29,5 +28,4 @@ tracing = "0.1"
 workspace-hack = { version = "0.1.0", path = "../workspace-hack" }
 
 [dev-dependencies]
-itertools = "0.14"
 rsync-core = { version = "0.1.0", path = "../rsync-core", features = ["tests"] }

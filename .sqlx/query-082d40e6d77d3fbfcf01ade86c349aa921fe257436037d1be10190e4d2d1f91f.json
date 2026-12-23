@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT blake2b AS \"blake2b!\"\nFROM objects\nWHERE revision = ANY($1::int[])\n  AND blake2b IS NOT NULL\nEXCEPT\nSELECT blake2b\nFROM objects\nWHERE revision = ANY($2::int[])\n  AND blake2b IS NOT NULL;\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "blake2b!",
+        "type_info": "Bytea",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4Array",
+        "Int4Array"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "082d40e6d77d3fbfcf01ade86c349aa921fe257436037d1be10190e4d2d1f91f"
+}
