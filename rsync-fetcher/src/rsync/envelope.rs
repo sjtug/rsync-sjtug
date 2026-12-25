@@ -66,11 +66,11 @@ impl<T: AsyncBufRead + Unpin> EnvelopeRead<T> {
             .unwrap_or(&msg)
             .to_owned();
         let e = match typ {
-            8 => {
+            // MPLEX_BASE (7) + FERROR_XFER (1) or FINFO (2). Protocols below 30 send warnings as FINFO.
+            8 | 9 => {
                 warn!("Sender: {}", msg);
                 return Poll::Ready(Ok(()));
             }
-            1 => eyre::eyre!("Server error: {}", msg),
             t => eyre::eyre!("Unknown error {}: {}", t, msg),
         };
         Poll::Ready(Err(std::io::Error::new(
@@ -182,6 +182,19 @@ mod tests {
             .read_exact(&mut out)
             .await?;
         Ok(out)
+    }
+
+    #[tokio::test]
+    async fn must_only_tolerate_sender_messages() {
+        for (tag, ok) in [(8, true), (9, true), (10, false)] {
+            let stream = [
+                frame(7, b"a"),
+                frame(tag, b"directory has vanished"),
+                frame(7, b"b"),
+            ]
+            .concat();
+            assert_eq!(read(&stream).await.ok(), ok.then_some(*b"ab"));
+        }
     }
 
     #[tokio::test]
