@@ -298,7 +298,7 @@ impl Expiry<Vec<u8>, Arc<Resolved>> for ExpiryPolicy {
         current_time: Instant,
     ) -> Option<Duration> {
         if let Resolved::Regular { expired_at, .. } = &**value {
-            Some(current_time - *expired_at)
+            Some(expired_at.saturating_duration_since(current_time))
         } else {
             None
         }
@@ -326,6 +326,7 @@ mod tests {
     #![allow(clippy::explicit_deref_methods, clippy::ignored_unit_patterns)]
 
     use std::future::ready;
+    use std::time::Instant;
 
     use bytesize::ByteSize;
     use eyre::eyre;
@@ -336,7 +337,7 @@ mod tests {
     use test_strategy::proptest;
     use tokio::sync::oneshot;
 
-    use crate::cache::NSCache;
+    use crate::cache::{NSCache, PRESIGN_TIMEOUT};
     use crate::opts::CacheOpts;
     use crate::path_resolve::Resolved;
 
@@ -447,6 +448,24 @@ mod tests {
             assert_eq!(e.to_string(), "boom2");
         } else {
             panic!("must be error");
+        }
+    }
+
+    #[tokio::test]
+    async fn must_reuse_regular_until_expired() {
+        let regular = |expired_at| Resolved::Regular {
+            url: "https://example.com".into(),
+            expired_at,
+        };
+        let now = Instant::now();
+        for (expired_at, reused) in [(now + PRESIGN_TIMEOUT / 2, true), (now, false)] {
+            let cache = NSCache::new_with_sync_l2(CACHE_CONFIG);
+            cache
+                .get_or_insert(&[1], ready(Ok(regular(expired_at))))
+                .await
+                .expect("no error");
+            let again = cache.get_or_insert(&[1], ready(Err(eyre!("miss")))).await;
+            assert_eq!(again.is_ok(), reused);
         }
     }
 

@@ -45,7 +45,9 @@ mod db_required {
     use eyre::Result;
     use http::{Method, Uri};
     use maplit::btreemap;
-    use opendal::raw::{Access, AccessorInfo, OpPresign, PresignedRequest, RpPresign};
+    use opendal::raw::{
+        Access, AccessorInfo, OpPresign, PresignOperation, PresignedRequest, RpPresign,
+    };
     use opendal::{Builder, Capability, ErrorKind, Operator, Scheme};
     use sqlx::PgPool;
     use tracing_actix_web::TracingLogger;
@@ -105,13 +107,17 @@ mod db_required {
                 });
             Arc::new(am)
         }
-        async fn presign(&self, path: &str, _: OpPresign) -> opendal::Result<RpPresign> {
+        async fn presign(&self, path: &str, args: OpPresign) -> opendal::Result<RpPresign> {
             let Some(uri) = self.path_to_presign.get(path) else {
                 return Err(opendal::Error::new(ErrorKind::NotFound, "not found"));
             };
+            let (method, uri) = match args.operation() {
+                PresignOperation::Stat(_) => (Method::HEAD, format!("{uri}head").parse().unwrap()),
+                _ => (Method::GET, uri.clone()),
+            };
             Ok(RpPresign::new(PresignedRequest::new(
-                Method::GET,
-                uri.clone(),
+                method,
+                uri,
                 Default::default(),
             )))
         }
@@ -195,6 +201,11 @@ mod db_required {
                 "intérêt2".as_bytes().to_vec(),
                 Metadata::directory(0, UNIX_EPOCH),
             ),
+            (
+                b"caf\xe9 100%".to_vec(),
+                Metadata::regular(0, UNIX_EPOCH, [5; 20]),
+            ),
+            (b"devel:".to_vec(), Metadata::directory(0, UNIX_EPOCH)),
             (b"h".to_vec(), Metadata::directory(0, UNIX_EPOCH)),
             (
                 b"h/i".to_vec(),
@@ -275,6 +286,7 @@ mod db_required {
             ("/test/a/b", [0; 20]),
             ("/test/%E4%BD%A0%E5%A5%BD%20%E4%B8%96%E7%95%8C", [2; 20]),
             ("/test/int%C3%A9r%C3%AAt", [3; 20]),
+            ("/test/caf%E9%20100%25", [5; 20]),
         ] {
             let req = test::TestRequest::get().uri(uri).to_request();
             let resp = test::call_service(&app, req).await;
@@ -285,11 +297,36 @@ mod db_required {
             );
         }
 
+        // HEAD requests need their own signature.
+        for (method, suffix) in [(Method::GET, ""), (Method::HEAD, "head")] {
+            let req = test::TestRequest::with_uri("/test/a/b")
+                .method(method.as_str().parse().unwrap())
+                .to_request();
+            let resp = test::call_service(&app, req).await;
+            assert_eq!(
+                resp.headers().get("Location").unwrap(),
+                &format!("test://{:x}/{suffix}", [0; 20].as_hex())
+            );
+        }
+
+        // Directories should be redirected to have a trailing slash.
+        let req = test::TestRequest::get().uri("/test/devel:").to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.headers().get("Location").unwrap(), "./devel:/");
+
         // Files that don't exist should return 404.
         let req = test::TestRequest::get().uri("/test/b").to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         assert_in_resp!(resp, "not found");
+
+        // So should paths that are too long.
+        let req = test::TestRequest::get()
+            .uri(&format!("/test/{}d", "a/../".repeat(1000)))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_in_resp!(resp, "path too long");
 
         // Should follow symlinks to files.
         for (uri, hash) in [("/test/a/c", [1; 20]), ("/test/z", [4; 20])] {
