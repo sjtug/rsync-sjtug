@@ -11,9 +11,9 @@ use actix_web::web::Data;
 use actix_web::{App, HttpServer, web};
 use actix_web_lab::middleware::NormalizePath;
 use clap::Parser;
-use eyre::Result;
+use eyre::{Result, bail};
 use sqlx::PgPool;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use tracing_actix_web::TracingLogger;
 
 use rsync_core::logging::{LogFormat, LogTarget};
@@ -95,7 +95,7 @@ pub async fn main() -> Result<()> {
     }
     tokio::select! {
         result = listener_handle => {
-            error!(?result, "Listener exited");
+            bail!("listener exited: {result:?}");
         }
         result = server.run() => {
             warn!(?result, "Server exited");
