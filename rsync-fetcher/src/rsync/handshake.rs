@@ -112,10 +112,16 @@ impl HandshakeConn {
 
         debug!("reading motd");
         loop {
-            let mut line = String::new();
-            if (&mut self.rx).take(1024).read_line(&mut line).await? == 0 {
+            let mut line = vec![];
+            if (&mut self.rx)
+                .take(1024)
+                .read_until(b'\n', &mut line)
+                .await?
+                == 0
+            {
                 bail!("server closed connection during handshake");
             }
+            let line = String::from_utf8_lossy(&line); // the motd can be in any encoding
 
             if line.starts_with("@ERROR") {
                 bail!("server error: {}", line);
@@ -181,7 +187,7 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).await;
         let (mut server, _) = listener.accept().await.unwrap();
         server
-            .write_all(b"@RSYNCD: 31.0\nmod\tcomment\n@RSYNCD: EXIT\n")
+            .write_all(b"@RSYNCD: 31.0\n\xbb\xb6\xd3\xad\nmod\tcomment\n@RSYNCD: EXIT\n")
             .await
             .unwrap();
         server.shutdown().await.unwrap();
@@ -197,6 +203,7 @@ mod tests {
         )
         .await
         .expect("handshake hangs");
-        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("closed connection"), "{err}");
     }
 }
