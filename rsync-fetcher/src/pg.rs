@@ -203,6 +203,7 @@ mod tests {
 
         use rsync_core::pg::{
             FileType, RevisionStatus, change_revision_status, create_revision, ensure_repository,
+            publish_revision,
         };
         use rsync_core::tests::generate_random_namespace;
 
@@ -211,6 +212,20 @@ mod tests {
         };
         use crate::rsync::file_list::FileEntry;
         use crate::utils::namespace_as_table;
+
+        #[sqlx::test(migrations = "../tests/migrations")]
+        async fn must_only_publish_partial(pool: PgPool) {
+            let ns = generate_random_namespace();
+            ensure_repository(&ns, &pool).await.unwrap();
+            let rev = create_revision(&ns, RevisionStatus::Partial, &pool)
+                .await
+                .unwrap();
+            publish_revision(rev, &pool).await.unwrap();
+            change_revision_status(rev, RevisionStatus::Stale, None, &pool)
+                .await
+                .unwrap();
+            assert!(publish_revision(rev, &pool).await.is_err());
+        }
 
         #[sqlx::test(migrations = "../tests/migrations")]
         async fn must_only_retire_newer_partials_in_namespace(pool: PgPool) {

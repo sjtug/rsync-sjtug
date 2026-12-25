@@ -10,8 +10,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
-use eyre::Result;
+use eyre::{Context, Result};
 use futures::FutureExt;
 use sqlx::PgPool;
 use tokio::sync::mpsc;
@@ -20,7 +19,7 @@ use tracing::{info, warn};
 use rsync_core::logging::{LogFormat, LogTarget};
 use rsync_core::logging::{init_color_eyre, init_logger};
 use rsync_core::pg::{
-    RevisionStatus, change_revision_status, create_revision, ensure_repository, insert_task,
+    RevisionStatus, create_revision, ensure_repository, insert_task, publish_revision,
 };
 use rsync_core::pg_lock::PgLock;
 use rsync_core::s3::{S3Opts, build_operator};
@@ -63,7 +62,7 @@ async fn main() -> Result<()> {
     // Exclusively lock namespace to ensure only one write operation(fetch, migrate, gc) is running
     // on the namespace.
     let ns_lock = PgLock::new_exclusive(namespace);
-    let ns_guard = ns_lock.lock(pool.acquire().await?).await?;
+    let mut ns_guard = ns_lock.lock(pool.acquire().await?).await?;
 
     let s3 = build_operator(&s3_opts)?;
 
@@ -84,7 +83,7 @@ async fn main() -> Result<()> {
             "file list matches latest live revision; skipping no-op revision creation."
         );
         let stats = conn.finish_empty_transfer().await;
-        retire_newer_partials(namespace, live_rev, &mut db_conn).await?;
+        retire_newer_partials(namespace, live_rev, ns_guard.conn()).await?;
         drop_fl_table(namespace, &mut db_conn).await?;
         system_guard.unlock().await?;
         ns_guard.unlock().await?;
@@ -164,13 +163,9 @@ async fn main() -> Result<()> {
     update_parent_ids(revision, &mut db_conn).await?;
 
     info!("committing transfer.");
-    change_revision_status(
-        revision,
-        RevisionStatus::Live,
-        Some(Utc::now()),
-        &mut db_conn,
-    )
-    .await?;
+    publish_revision(revision, ns_guard.conn())
+        .await
+        .context("failed to publish revision")?;
 
     // Finalize rsync connection.
     let stats = finalize(&mut *generator, &mut *receiver).await?;
