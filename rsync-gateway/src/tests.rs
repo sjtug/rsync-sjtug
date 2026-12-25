@@ -195,6 +195,11 @@ mod db_required {
                 "intérêt2".as_bytes().to_vec(),
                 Metadata::directory(0, UNIX_EPOCH),
             ),
+            (
+                b"caf\xe9 100%".to_vec(),
+                Metadata::regular(0, UNIX_EPOCH, [5; 20]),
+            ),
+            (b"devel:".to_vec(), Metadata::directory(0, UNIX_EPOCH)),
             (b"h".to_vec(), Metadata::directory(0, UNIX_EPOCH)),
             (
                 b"h/i".to_vec(),
@@ -275,6 +280,7 @@ mod db_required {
             ("/test/a/b", [0; 20]),
             ("/test/%E4%BD%A0%E5%A5%BD%20%E4%B8%96%E7%95%8C", [2; 20]),
             ("/test/int%C3%A9r%C3%AAt", [3; 20]),
+            ("/test/caf%E9%20100%25", [5; 20]),
         ] {
             let req = test::TestRequest::get().uri(uri).to_request();
             let resp = test::call_service(&app, req).await;

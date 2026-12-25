@@ -48,9 +48,14 @@ pub async fn main_handler(
 ) -> impl Responder + use<> {
     let prefix = prefix.as_str();
     let full_path = req.path();
-    let path = req.match_info().get("path").map_or_else(Vec::new, |path| {
-        percent_encoding::percent_decode(path.trim_end_matches('/').as_bytes()).collect()
-    });
+    // Not `match_info`: it replaces bytes that are not UTF-8.
+    let prefix_parts = prefix.split('/').count();
+    let path = full_path
+        .splitn(prefix_parts + 2, '/')
+        .nth(prefix_parts + 1)
+        .unwrap_or_default();
+    let path: Vec<u8> =
+        percent_encoding::percent_decode(path.trim_end_matches('/').as_bytes()).collect();
     let req_path = if full_path.ends_with('/') {
         let mut p = path.clone();
         p.push(b'/');
