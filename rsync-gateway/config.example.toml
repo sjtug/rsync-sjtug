@@ -11,5 +11,5 @@ namespace = "fedora"
 
 [endpoints.debian]
 s3_bucket = "rsync"
-s3_website = "debian"
+s3_prefix = "debian"
 namespace = "debian"
