@@ -20,12 +20,13 @@ use tracing::{debug, info, instrument};
 use crate::rsync::checksum::SumHead;
 use crate::rsync::envelope::EnvelopeRead;
 use crate::rsync::file_list::FileEntry;
+use crate::rsync::idle_timeout::IdleTimeout;
 use crate::rsync::outstanding::Outstanding;
 use crate::rsync::progress_display::ProgressDisplay;
 use crate::rsync::uploader::UploadTask;
 
 pub struct Receiver {
-    rx: EnvelopeRead<BufReader<OwnedReadHalf>>,
+    rx: EnvelopeRead<BufReader<IdleTimeout<OwnedReadHalf>>>,
     upload_tx: Option<flume::Sender<UploadTask>>,
     file_list: Arc<Vec<FileEntry>>,
     seed: i32,
@@ -40,7 +41,7 @@ impl Receiver {
     // We are fine with this because it's a private constructor.
     #[allow(clippy::too_many_arguments)]
     pub const fn new(
-        rx: EnvelopeRead<BufReader<OwnedReadHalf>>,
+        rx: EnvelopeRead<BufReader<IdleTimeout<OwnedReadHalf>>>,
         upload_tx: flume::Sender<UploadTask>,
         file_list: Arc<Vec<FileEntry>>,
         seed: i32,
@@ -69,7 +70,7 @@ impl Receiver {
 }
 
 impl Deref for Receiver {
-    type Target = EnvelopeRead<BufReader<OwnedReadHalf>>;
+    type Target = EnvelopeRead<BufReader<IdleTimeout<OwnedReadHalf>>>;
 
     fn deref(&self) -> &Self::Target {
         &self.rx

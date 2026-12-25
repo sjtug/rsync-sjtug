@@ -4,6 +4,7 @@
 //! sends the motd message, and client sends the module name, path name, options, and filter rules.
 
 use std::fmt::{Debug, Formatter};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose;
@@ -19,6 +20,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::rsync::envelope::EnvelopeRead;
 use crate::rsync::filter::Rule;
+use crate::rsync::idle_timeout::IdleTimeout;
 use crate::rsync::mux_conn::MuxConn;
 use crate::rsync::version::{SUPPORTED_VERSION, Version};
 
@@ -68,15 +70,15 @@ impl Auth {
 #[derive(Debug)]
 pub struct HandshakeConn {
     pub tx: OwnedWriteHalf,
-    pub rx: BufReader<OwnedReadHalf>,
+    pub rx: BufReader<IdleTimeout<OwnedReadHalf>>,
 }
 
 impl HandshakeConn {
-    pub fn new(stream: TcpStream) -> Self {
+    pub fn new(stream: TcpStream, timeout: Option<Duration>) -> Self {
         let (rx, tx) = stream.into_split();
         Self {
             tx,
-            rx: BufReader::with_capacity(256 * 1024, rx),
+            rx: BufReader::with_capacity(256 * 1024, IdleTimeout::new(rx, timeout)),
         }
     }
 
@@ -171,7 +173,7 @@ mod tests {
             username: String::new(),
             password: String::new(),
         };
-        let mut conn = HandshakeConn::new(client.unwrap());
+        let mut conn = HandshakeConn::new(client.unwrap(), None);
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             conn.start_inband_exchange("", "", auth),
