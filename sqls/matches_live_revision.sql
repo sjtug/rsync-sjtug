@@ -1,4 +1,4 @@
--- The receiver deduplicates filenames, and (revision, filename) is unique in objects.
+-- Staging deduplicates filenames, and (revision, filename) is unique in objects.
 -- Compare both directions: a deletion or a changed link can require a new revision
 -- even when no regular file needs downloading.
 WITH staged AS (
@@ -10,7 +10,9 @@ WITH staged AS (
            CASE WHEN is_symlink(mode) THEN target END AS target
     FROM rsync_filelist
     WHERE is_regular(mode) OR is_directory(mode) OR is_symlink(mode)
-), live AS (
+-- Without MATERIALIZED, NOT EXISTS makes PG15 plan for a fast first row and scan all of `objects`:
+-- 258k pages instead of 386 for an 8k-file repository (7M rows in total).
+), live AS MATERIALIZED (
     SELECT filename, len, modify_time, type, target
     FROM objects
     WHERE revision = $1
