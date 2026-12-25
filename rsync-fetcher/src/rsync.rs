@@ -66,14 +66,17 @@ async fn connect_with_proxy(target: &str) -> Result<TcpStream> {
         let proxy_password = decode(proxy.password().unwrap_or_default());
 
         let stream = if proxy_username.is_empty() {
-            info!("connecting to {} via SOCKS5 proxy {}", target, proxy);
+            info!(
+                "connecting to {} via SOCKS5 proxy {}:{}",
+                target, proxy_addr, proxy_port
+            );
             Socks5Stream::connect((proxy_addr, proxy_port), target)
                 .await
                 .context("proxy or rsync server refused connection. Are they running?")?
         } else {
             info!(
-                "connecting to {} via SOCKS5 proxy {} as {}",
-                target, proxy, proxy_username
+                "connecting to {} via SOCKS5 proxy {}:{} as {}",
+                target, proxy_addr, proxy_port, proxy_username
             );
             Socks5Stream::connect_with_password(
                 (proxy_addr, proxy_port),
