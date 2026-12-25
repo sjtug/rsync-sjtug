@@ -23,6 +23,14 @@ use crate::rsync::file_list::FileEntry;
 use crate::rsync::progress_display::ProgressDisplay;
 
 const UPLOAD_CHUNK_SIZE: usize = 10 * 1024 * 1024;
+/// S3 rejects uploads with more parts.
+const MAX_UPLOAD_PARTS: u64 = 10_000;
+
+fn upload_chunk_size(len: u64) -> usize {
+    usize::try_from(len.div_ceil(MAX_UPLOAD_PARTS))
+        .unwrap_or(usize::MAX)
+        .max(UPLOAD_CHUNK_SIZE)
+}
 
 pub struct Uploader {
     rx: flume::Receiver<UploadTask>,
@@ -95,7 +103,7 @@ impl Uploader {
                 file.seek(SeekFrom::Start(0))
                     .await
                     .expect("unable to seek file");
-                self.upload_s3(filename, file, &blake2b_hash).await?;
+                self.upload_s3(filename, file, len, &blake2b_hash).await?;
                 self.uploaded.insert(blake2b_hash);
             }
             self.pb.dec_uploading(1);
@@ -112,6 +120,7 @@ impl Uploader {
         &self,
         filename: Option<&[u8]>,
         target_file: File,
+        len: u64,
         blake2b_hash: &[u8; 20],
     ) -> Result<()> {
         // File is content addressed by its blake2b hash.
@@ -132,22 +141,34 @@ impl Uploader {
                 format!("attachment; filename=\"{encoded_name}\"; filename*=UTF-8''{encoded_name}")
             });
 
-            let writer = content_disposition
+            let mut writer = content_disposition
                 .map_or_else(
-                    || self.s3.writer_with(&key).chunk(UPLOAD_CHUNK_SIZE),
+                    || self.s3.writer_with(&key).chunk(upload_chunk_size(len)),
                     |content_disposition| {
                         self.s3
                             .writer_with(&key)
-                            .chunk(UPLOAD_CHUNK_SIZE)
+                            .chunk(upload_chunk_size(len))
                             .content_disposition(&content_disposition)
                     },
                 )
                 .await?;
 
-            let writer_sink = writer.into_bytes_sink();
-            let file_stream =
+            let mut file_stream =
                 tokio_util::io::ReaderStream::with_capacity(target_file, UPLOAD_CHUNK_SIZE);
-            file_stream.forward(writer_sink).await?;
+            let written = async {
+                while let Some(chunk) = file_stream.next().await {
+                    writer.write(chunk?).await?;
+                }
+                writer.close().await?;
+                Ok(())
+            }
+            .await;
+            if written.is_err()
+                && let Err(e) = writer.abort().await
+            {
+                warn!(?e, key, "failed to abort upload; its parts may stay in S3");
+            }
+            return written;
         }
         Ok(())
     }
@@ -171,5 +192,18 @@ impl Uploader {
 impl Drop for Uploader {
     fn drop(&mut self) {
         info!("uploader dropped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_UPLOAD_PARTS, UPLOAD_CHUNK_SIZE, upload_chunk_size};
+
+    #[test]
+    fn must_not_exceed_max_upload_parts() {
+        assert_eq!(upload_chunk_size(1), UPLOAD_CHUNK_SIZE);
+        for len in [100u64 << 30, (100 << 30) + 1, 5 << 40] {
+            assert!(len.div_ceil(upload_chunk_size(len) as u64) <= MAX_UPLOAD_PARTS);
+        }
     }
 }
