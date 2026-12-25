@@ -302,6 +302,14 @@ mod db_required {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         assert_in_resp!(resp, "not found");
 
+        // So should paths that are too long.
+        let req = test::TestRequest::get()
+            .uri(&format!("/test/{}d", "a/../".repeat(1000)))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_in_resp!(resp, "path too long");
+
         // Should follow symlinks to files.
         for (uri, hash) in [("/test/a/c", [1; 20]), ("/test/z", [4; 20])] {
             let req = test::TestRequest::get().uri(uri).to_request();
