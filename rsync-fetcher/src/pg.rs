@@ -81,7 +81,15 @@ pub async fn insert_file_list_to_db<'a>(
     let (mut names, mut lens, mut mtimes, mut modes, mut targets, mut ids) =
         (vec![], vec![], vec![], vec![], vec![], vec![]);
     #[allow(clippy::cast_possible_wrap)]
-    for entry in file_list {
+    // Same as rsync: a repeated name keeps its first entry, unless another one is a directory.
+    for entry in file_list
+        .chunk_by(|x, y| x.name == y.name)
+        .filter_map(|same| {
+            same.iter()
+                .find(|entry| unix_mode::is_dir(entry.mode))
+                .or_else(|| same.first())
+        })
+    {
         let FileEntry {
             name,
             len,
@@ -188,15 +196,21 @@ mod tests {
     #![allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
 
     mod db_required {
-        use sqlx::PgPool;
+        use std::time::UNIX_EPOCH;
 
         use chrono::Utc;
+        use sqlx::PgPool;
+
         use rsync_core::pg::{
             FileType, RevisionStatus, change_revision_status, create_revision, ensure_repository,
         };
         use rsync_core::tests::generate_random_namespace;
 
-        use crate::pg::{retire_newer_partials, update_parent_ids};
+        use crate::pg::{
+            create_fl_table, insert_file_list_to_db, retire_newer_partials, update_parent_ids,
+        };
+        use crate::rsync::file_list::FileEntry;
+        use crate::utils::namespace_as_table;
 
         #[sqlx::test(migrations = "../tests/migrations")]
         async fn must_only_retire_newer_partials_in_namespace(pool: PgPool) {
@@ -221,6 +235,29 @@ mod tests {
                     .await
                     .unwrap();
             assert_eq!(statuses, [Partial, Live, Stale, Partial]);
+        }
+
+        #[sqlx::test(migrations = "../tests/migrations")]
+        async fn must_stage_repeated_names_once(pool: PgPool) {
+            let ns = generate_random_namespace();
+            let files = [
+                FileEntry::regular("a".into(), 1, UNIX_EPOCH, 0),
+                FileEntry::regular("a".into(), 2, UNIX_EPOCH, 1),
+                FileEntry::regular("b".into(), 1, UNIX_EPOCH, 2),
+                FileEntry::directory("b".into(), 1, UNIX_EPOCH, 3),
+                FileEntry::regular("c".into(), 1, UNIX_EPOCH, 4),
+            ];
+            create_fl_table(&ns, &pool).await.unwrap();
+            insert_file_list_to_db(&ns, &files, &pool).await.unwrap();
+
+            let table = namespace_as_table(&ns);
+            let staged: Vec<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT idx FROM {table}_fl ORDER BY idx"
+            )))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(staged, [0, 3, 4]);
         }
 
         #[sqlx::test(migrations = "../tests/migrations")]

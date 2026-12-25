@@ -82,8 +82,9 @@ impl EnvelopeRead<BufReader<IdleTimeout<OwnedReadHalf>>> {
         }
         spinner.finish_and_clear();
 
-        list.sort_unstable_by(|x, y| x.name.cmp(&y.name));
-        list.dedup_by(|x, y| x.name == y.name);
+        // The server addresses files by their position in this order, so repeated names must keep
+        // their slots and the sort must be stable.
+        list.sort_by(|x, y| x.name.cmp(&y.name));
 
         info!("{} files", list.len());
 

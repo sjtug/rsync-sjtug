@@ -1,4 +1,4 @@
--- The receiver deduplicates filenames, and (revision, filename) is unique in objects.
+-- Staging deduplicates filenames, and (revision, filename) is unique in objects.
 -- Compare both directions: a deletion or a changed link can require a new revision
 -- even when no regular file needs downloading.
 WITH staged AS (
