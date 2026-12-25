@@ -32,6 +32,12 @@ pub enum Resolved {
         url: String,
         // Duration since UNIX epoch.
         #[with(SkipRkyv)]
+        #[cfg_attr(
+            test,
+            proptest(
+                strategy = "proptest::strategy::LazyJust::new(|| Instant::now() + PRESIGN_TIMEOUT / 2)"
+            )
+        )]
         expired_at: Instant,
     },
     NotFound {
