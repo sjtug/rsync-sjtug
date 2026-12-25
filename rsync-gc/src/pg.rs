@@ -1,4 +1,7 @@
+use std::collections::HashSet;
+
 use eyre::Result;
+use futures::TryStreamExt;
 use sqlx::{Acquire, Postgres};
 use tracing::instrument;
 
@@ -135,4 +138,34 @@ pub async fn remove_revisions<'a>(
     .execute(&mut *db.acquire().await?)
     .await?;
     Ok(())
+}
+
+/// Whether the namespace has a live revision.
+///
+/// # Errors
+/// Returns error if db query fails.
+pub async fn has_live_revision<'a>(
+    namespace: &str,
+    db: impl Acquire<'a, Database = Postgres>,
+) -> Result<bool> {
+    let latest = sqlx::query_file!("../sqls/latest_live_revision.sql", namespace)
+        .fetch_optional(&mut *db.acquire().await?)
+        .await?;
+    Ok(latest.is_some())
+}
+
+/// All hashes referred to by any revision of any namespace.
+///
+/// # Errors
+/// Returns error if db query fails.
+pub async fn known_hashes<'a>(
+    db: impl Acquire<'a, Database = Postgres>,
+) -> Result<HashSet<[u8; 20]>> {
+    Ok(sqlx::query!(
+        r#"SELECT DISTINCT blake2b AS "blake2b!" FROM objects WHERE blake2b IS NOT NULL"#
+    )
+    .map(|row| <[u8; 20]>::try_from(row.blake2b).expect("blake2b length"))
+    .fetch(&mut *db.acquire().await?)
+    .try_collect()
+    .await?)
 }

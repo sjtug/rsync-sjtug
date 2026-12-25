@@ -1,6 +1,7 @@
 use std::panic::PanicHookInfo;
 use std::{env, io, panic};
 
+use tracing::level_filters::LevelFilter;
 use tracing::{Subscriber, error};
 use tracing_error::ErrorLayer;
 use tracing_subscriber::filter::filter_fn;
@@ -64,7 +65,8 @@ where
 
 /// Init logger with `tracing_subscriber`, setup eyre trace helper, metrics helper, and panic handler.
 ///
-/// This must be called after eyre setup or panic handler will not work.
+/// This must be called after eyre setup or panic handler will not work, and after loading `.env` or
+/// `RUST_LOG` in it has no effect.
 ///
 /// # Panics
 /// Panics if tracing registry is poisoned or gone during initialization, which is unlikely.
@@ -92,7 +94,11 @@ pub fn init_logger(target: LogTarget, format: LogFormat) -> LoggerHandle {
     };
 
     let builder = tracing_subscriber::Registry::default()
-        .with(EnvFilter::from_default_env())
+        .with(
+            EnvFilter::builder()
+                .with_default_directive(LevelFilter::INFO.into())
+                .from_env_lossy(),
+        )
         .with(ErrorLayer::default())
         .with(stderr_layer)
         .with(subscriber);

@@ -18,7 +18,7 @@ the database instead of to a filesystem.
 ## Implementation Details
 
 1. Connect to Postgres and S3, check if there's already another instance (fetcher, gc) running.
-2. Fetch file list from rsync server.
+2. Fetch file list from rsync server. If it matches the latest live revision, stop here without creating a revision.
 3. Calculate the delta between the remote file list and local files, which is the union of files in all live and partial
 revisions.
 4. Create a new partial revision.
