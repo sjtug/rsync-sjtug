@@ -97,6 +97,7 @@ enum IOChunk {
 #[derive(Debug)]
 struct RecvResult {
     target_file: File,
+    len: u64,
     blake2b_hash: [u8; 20],
 }
 
@@ -169,6 +170,7 @@ impl Receiver {
         // Receive file data.
         let RecvResult {
             target_file,
+            len,
             blake2b_hash,
         } = self.recv_data(basis_file).await?;
 
@@ -182,6 +184,7 @@ impl Receiver {
             .expect("task can be run only once")
             .send_async(UploadTask {
                 idx,
+                len,
                 blake2b_hash,
                 file: fs::File::from_std(target_file),
             })
@@ -298,15 +301,17 @@ impl Receiver {
         ensure!(md4 == remote_md4, "checksum mismatch");
 
         // A debug log anyway.
+        let len = transferred + copied;
         #[allow(clippy::cast_precision_loss)]
-        let (transferred, total) = (transferred as f64, (transferred + copied) as f64);
-        debug!(ratio = transferred / total, "transfer ratio");
+        let ratio = transferred as f64 / len as f64;
+        debug!(ratio, "transfer ratio");
 
         // No need to set perms because we'll upload it to s3.
 
         target_file.seek(SeekFrom::Start(0))?;
         Ok(RecvResult {
             target_file,
+            len,
             blake2b_hash: blake2b,
         })
     }
