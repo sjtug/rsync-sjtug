@@ -3,7 +3,9 @@
 //! In this stage, the client and server exchange information about the protocol version, server
 //! sends the motd message, and client sends the module name, path name, options, and filter rules.
 
+use std::ffi::OsStr;
 use std::fmt::{Debug, Formatter};
+use std::os::unix::ffi::OsStrExt;
 use std::time::Duration;
 
 use base64::Engine;
@@ -11,6 +13,7 @@ use base64::engine::general_purpose;
 use digest::Digest;
 use eyre::{Result, bail};
 use md4::Md4;
+use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -44,11 +47,11 @@ impl Auth {
         let username = if url.username().is_empty() {
             "nobody".to_string()
         } else {
-            url.username().to_string()
+            decode(url.username())
         };
         let password = url
             .password()
-            .map(ToString::to_string)
+            .map(decode)
             .or_else(|| std::env::var("RSYNC_PASSWORD").ok())
             .unwrap_or_default();
         Self { username, password }
@@ -62,6 +65,10 @@ impl Auth {
         let response = general_purpose::STANDARD_NO_PAD.encode(hash);
         format!("{} {}", self.username, response)
     }
+}
+
+pub fn decode(s: &str) -> String {
+    percent_decode_str(s).decode_utf8_lossy().into_owned()
 }
 
 /// Represents a connection that is in the handshake phase.
@@ -85,8 +92,8 @@ impl HandshakeConn {
     #[instrument(skip(self))]
     pub async fn start_inband_exchange(
         &mut self,
-        module: &str,
-        path: &str,
+        module: &OsStr,
+        path: &OsStr,
         auth: Auth,
     ) -> Result<()> {
         debug!("negotiate protocol version");
@@ -99,8 +106,9 @@ impl HandshakeConn {
 
         debug!(%remote_protocol, local_protocol = 27, "protocol negotiated");
 
-        debug!(module, "send module name");
-        self.tx.write_all(format!("{module}\n").as_bytes()).await?;
+        debug!(?module, "send module name");
+        self.tx.write_all(module.as_bytes()).await?;
+        self.tx.write_all(b"\n").await?;
 
         debug!("reading motd");
         loop {
@@ -126,10 +134,11 @@ impl HandshakeConn {
         }
 
         // -l preserve_links -t preserve_times -r recursive -p perms
-        let options = ["--server", "--sender", "-ltpr", ".", path];
+        let options = ["--server", "--sender", "-ltpr", "."].map(OsStr::new);
         debug!(?options, "send options");
-        for opt in options {
-            self.tx.write_all(format!("{opt}\n").as_bytes()).await?;
+        for opt in options.into_iter().chain([path]) {
+            self.tx.write_all(opt.as_bytes()).await?;
+            self.tx.write_all(b"\n").await?;
         }
         self.tx.write_all(b"\n").await?;
 
@@ -151,12 +160,20 @@ impl HandshakeConn {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     use std::time::Duration;
 
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
 
     use crate::rsync::handshake::{Auth, HandshakeConn};
+
+    #[test]
+    fn must_decode_credentials() {
+        let url = "rsync://us%40er:p%3Dss@host/mod".parse().unwrap();
+        let auth = Auth::from_url_and_env(&url);
+        assert_eq!((&*auth.username, &*auth.password), ("us@er", "p=ss"));
+    }
 
     #[tokio::test]
     async fn must_fail_when_server_closes_after_module_list() {
@@ -176,7 +193,7 @@ mod tests {
         let mut conn = HandshakeConn::new(client.unwrap(), None);
         let result = tokio::time::timeout(
             Duration::from_secs(10),
-            conn.start_inband_exchange("", "", auth),
+            conn.start_inband_exchange(OsStr::new(""), OsStr::new(""), auth),
         )
         .await
         .expect("handshake hangs");

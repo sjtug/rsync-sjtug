@@ -1,6 +1,9 @@
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::time::Duration;
 
-use eyre::{Context, ContextCompat, Result, bail};
+use eyre::{Context, ContextCompat, Result, bail, ensure};
+use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_socks::tcp::Socks5Stream;
@@ -10,7 +13,7 @@ use url::Url;
 use crate::rsync::downloader::Downloader;
 use crate::rsync::envelope::RsyncReadExt;
 use crate::rsync::generator::Generator;
-use crate::rsync::handshake::{Auth, HandshakeConn};
+use crate::rsync::handshake::{Auth, HandshakeConn, decode};
 use crate::rsync::progress_display::ProgressDisplay;
 use crate::rsync::receiver::Receiver;
 use crate::rsync::stats::Stats;
@@ -59,8 +62,8 @@ async fn connect_with_proxy(target: &str) -> Result<TcpStream> {
         }
         let proxy_addr = proxy.host_str().context("missing proxy host")?;
         let proxy_port = proxy.port().unwrap_or(1080);
-        let proxy_username = proxy.username();
-        let proxy_password = proxy.password().unwrap_or_default();
+        let proxy_username = decode(proxy.username());
+        let proxy_password = decode(proxy.password().unwrap_or_default());
 
         let stream = if proxy_username.is_empty() {
             info!("connecting to {} via SOCKS5 proxy {}", target, proxy);
@@ -75,8 +78,8 @@ async fn connect_with_proxy(target: &str) -> Result<TcpStream> {
             Socks5Stream::connect_with_password(
                 (proxy_addr, proxy_port),
                 target,
-                proxy_username,
-                proxy_password,
+                &proxy_username,
+                &proxy_password,
             )
             .await
             .context("proxy or rsync server refused connection. Are they running?")?
@@ -90,11 +93,23 @@ async fn connect_with_proxy(target: &str) -> Result<TcpStream> {
     }
 }
 
+/// Decoded module name, and path including the module.
+fn remote_path(url: &Url) -> Result<(OsString, OsString)> {
+    let path: Vec<u8> = percent_decode_str(url.path().trim_start_matches('/')).collect();
+    ensure!(!path.contains(&b'\n'), "remote path contains a newline");
+    let module = path
+        .split(|c| *c == b'/')
+        .next()
+        .unwrap_or_default()
+        .to_vec();
+    ensure!(!module.is_empty(), "empty remote path");
+    Ok((OsString::from_vec(module), OsString::from_vec(path)))
+}
+
 pub async fn start_handshake(url: &Url, timeout: Option<Duration>) -> Result<HandshakeConn> {
     let port = url.port().unwrap_or(873);
-    let path = url.path().trim_start_matches('/');
+    let (module, path) = remote_path(url)?;
     let auth = Auth::from_url_and_env(url);
-    let module = path.split('/').next().context("empty remote path")?;
 
     let target = format!(
         "{}:{}",
@@ -110,7 +125,9 @@ pub async fn start_handshake(url: &Url, timeout: Option<Duration>) -> Result<Han
     };
 
     let mut handshake = HandshakeConn::new(stream, timeout);
-    handshake.start_inband_exchange(module, path, auth).await?;
+    handshake
+        .start_inband_exchange(&module, &path, auth)
+        .await?;
 
     Ok(handshake)
 }
@@ -131,4 +148,20 @@ pub async fn finalize(
         written,
         size,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remote_path;
+
+    #[test]
+    fn must_decode_remote_path() {
+        let parse = |url: &str| remote_path(&url.parse().unwrap());
+        let (module, path) = parse("rsync://host/mod/my%20dir/%E9/").unwrap();
+        assert_eq!(module, "mod");
+        assert_eq!(path.as_encoded_bytes(), b"mod/my dir/\xe9/");
+        for url in ["rsync://host/", "rsync://host", "rsync://host/mod/a%0Ab"] {
+            assert!(parse(url).is_err(), "{url}");
+        }
+    }
 }
