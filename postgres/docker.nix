@@ -94,31 +94,49 @@ let
         exec su-exec postgres:postgres "$0" "$@"
       fi
 
+      # postgresql.conf hardcodes the default name.
+      cron_opt="cron.database_name=$POSTGRES_DB"
+
+      # Set up in a subdirectory, so that an interrupted setup starts over.
+      init="$PGDATA/.init"
       if [ ! -s "$PGDATA/PG_VERSION" ]; then
-        initdb -D "$PGDATA" --username="$POSTGRES_USER"
-        cat >> "$PGDATA/pg_hba.conf" <<'EOF'
+        if [ ! -e "$init/.ready" ]; then
+          rm -rf "$init"
+          initdb -D "$init" --username="$POSTGRES_USER"
+          cat >> "$init/pg_hba.conf" <<'EOF'
       host    all             all             0.0.0.0/0               trust
       host    all             all             ::/0                    trust
       EOF
 
-        pg_ctl -D "$PGDATA" \
-          -o "-c listen_addresses= -c unix_socket_directories=$PGHOST" \
-          -w start
+          pg_ctl -D "$init" \
+            -o "-c listen_addresses= -c unix_socket_directories=$PGHOST" \
+            -w start
 
-        createdb --username="$POSTGRES_USER" "$POSTGRES_DB"
+          createdb --username="$POSTGRES_USER" "$POSTGRES_DB"
 
-        pg_ctl -D "$PGDATA" -m fast -w stop
+          pg_ctl -D "$init" -m fast -w stop
 
-        pg_ctl -D "$PGDATA" \
-          -o "-c config_file=/etc/postgresql/postgresql.conf -c listen_addresses= -c unix_socket_directories=$PGHOST" \
-          -w start
+          pg_ctl -D "$init" \
+            -o "-c config_file=/etc/postgresql/postgresql.conf -c $cron_opt -c listen_addresses= -c unix_socket_directories=$PGHOST" \
+            -w start
 
-        bash /docker-entrypoint-initdb.d/setup.sh
+          bash /docker-entrypoint-initdb.d/setup.sh
 
-        pg_ctl -D "$PGDATA" -m fast -w stop
+          pg_ctl -D "$init" -m fast -w stop
+          touch "$init/.ready"
+          sync
+        fi
+
+        # PG_VERSION must be last because it marks the setup as complete.
+        for file in "$init"/*; do
+          [ "$file" = "$init/PG_VERSION" ] || mv "$file" "$PGDATA/"
+        done
+        sync
+        mv "$init/PG_VERSION" "$PGDATA/"
       fi
+      rm -rf "$init"
 
-      exec postgres -D "$PGDATA" "$@"
+      exec postgres -D "$PGDATA" "$@" -c "$cron_opt"
     '';
   };
 in
