@@ -14,7 +14,7 @@ use eyre::Result;
 use futures::FutureExt;
 use sqlx::PgPool;
 use tokio::sync::mpsc;
-use tracing::info;
+use tracing::{info, warn};
 
 use rsync_core::logging::{LogFormat, LogTarget};
 use rsync_core::logging::{init_color_eyre, init_logger};
@@ -139,6 +139,13 @@ async fn main() -> Result<()> {
         tokio::spawn(uploader.upload_tasks()).map(flatten_err),
     )?;
     progress.finalize().await?;
+    let missing = transfer_items.len().saturating_sub(receiver.received());
+    if missing > 0 {
+        warn!(
+            missing,
+            "server did not send some listed files; publishing without them."
+        );
+    }
 
     info!("waiting for database insertion to finish.");
     insert_handle.await??;

@@ -6,11 +6,14 @@
 //! Adopted from arrsync.
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Poll, ready};
 
 use eyre::Result;
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, ReadBuf};
 use tracing::{trace, warn};
+
+use crate::rsync::outstanding::Outstanding;
 
 /// Strips rsync data frame headers and prints non-data frames as warning messages
 #[derive(Debug)]
@@ -20,6 +23,7 @@ pub struct EnvelopeRead<T: AsyncBufRead + Unpin> {
     frame_remaining: usize,
     pending_error: Option<(u8, Vec<u8>)>,
     pending_header: Option<([u8; 4], u8)>,
+    outstanding: Option<Arc<Outstanding>>,
 }
 
 impl<T: AsyncBufRead + Unpin> EnvelopeRead<T> {
@@ -29,7 +33,13 @@ impl<T: AsyncBufRead + Unpin> EnvelopeRead<T> {
             frame_remaining: 0,
             pending_error: None,
             pending_header: None,
+            outstanding: None,
         }
+    }
+
+    /// Report sender warnings to `outstanding`.
+    pub fn track_outstanding(&mut self, outstanding: Arc<Outstanding>) {
+        self.outstanding = Some(outstanding);
     }
 
     /// Read the pending non-data frame. `Ok` means it was a warning and has been consumed.
@@ -69,6 +79,9 @@ impl<T: AsyncBufRead + Unpin> EnvelopeRead<T> {
             // MPLEX_BASE (7) + FERROR_XFER (1) or FINFO (2). Protocols below 30 send warnings as FINFO.
             8 | 9 => {
                 warn!("Sender: {}", msg);
+                if let Some(outstanding) = &self.outstanding {
+                    outstanding.warned(&msg);
+                }
                 return Poll::Ready(Ok(()));
             }
             t => eyre::eyre!("Unknown error {}: {}", t, msg),

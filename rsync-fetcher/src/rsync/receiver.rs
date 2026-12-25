@@ -17,14 +17,12 @@ use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::{Semaphore, mpsc};
 use tracing::{debug, info, instrument};
 
-use rsync_core::utils::ToHex;
-
 use crate::rsync::checksum::SumHead;
 use crate::rsync::envelope::EnvelopeRead;
 use crate::rsync::file_list::FileEntry;
+use crate::rsync::outstanding::Outstanding;
 use crate::rsync::progress_display::ProgressDisplay;
 use crate::rsync::uploader::UploadTask;
-use crate::utils::hash;
 
 pub struct Receiver {
     rx: EnvelopeRead<BufReader<OwnedReadHalf>>,
@@ -33,6 +31,8 @@ pub struct Receiver {
     seed: i32,
     basis_dir: TempDir,
     permits: Arc<Semaphore>,
+    outstanding: Arc<Outstanding>,
+    received: usize,
     pb: ProgressDisplay,
 }
 
@@ -46,6 +46,7 @@ impl Receiver {
         seed: i32,
         basis_dir: TempDir,
         permits: Arc<Semaphore>,
+        outstanding: Arc<Outstanding>,
         pb: ProgressDisplay,
     ) -> Self {
         Self {
@@ -55,8 +56,15 @@ impl Receiver {
             seed,
             basis_dir,
             permits,
+            outstanding,
+            received: 0,
             pb,
         }
+    }
+
+    /// Number of files received so far.
+    pub const fn received(&self) -> usize {
+        self.received
     }
 }
 
@@ -137,10 +145,10 @@ impl Receiver {
                 break;
             }
 
-            // Intended sign loss.
-            #[allow(clippy::cast_sign_loss)]
-            let idx = idx as usize;
-            self.recv_file(idx).await?;
+            #[allow(clippy::cast_sign_loss)] // intended
+            let idx = idx as u32;
+            self.outstanding.answered(idx)?;
+            self.recv_file(idx as usize).await?;
         }
 
         info!("recv finish");
@@ -165,6 +173,7 @@ impl Receiver {
 
         // Release permit.
         self.permits.add_permits(1);
+        self.received += 1;
         self.pb.dec_pending(1);
 
         self.upload_tx
@@ -182,10 +191,7 @@ impl Receiver {
     }
 
     fn try_get_basis_file(&self, path: &[u8]) -> Result<Option<BasisFile>> {
-        let basis_path = self
-            .basis_dir
-            .path()
-            .join(format!("{:x}", hash(path).as_hex()));
+        let basis_path = self.outstanding.basis_path(path);
         match File::open(&basis_path) {
             Ok(file) => Ok(Some(BasisFile {
                 _path: TempPath::try_from_path(basis_path)?,

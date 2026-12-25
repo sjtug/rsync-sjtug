@@ -16,6 +16,7 @@ use tracing::{debug, info};
 use crate::plan::TransferItem;
 use crate::rsync::checksum::{SumHead, checksum_payload};
 use crate::rsync::file_list::FileEntry;
+use crate::rsync::outstanding::Outstanding;
 use crate::rsync::progress_display::ProgressDisplay;
 use crate::utils::ignore_mode;
 
@@ -25,6 +26,7 @@ pub struct Generator {
     file_list: Arc<Vec<FileEntry>>,
     seed: i32,
     permits: Arc<Semaphore>,
+    outstanding: Arc<Outstanding>,
     basis_rx: mpsc::Receiver<(u32, File)>,
     pb: ProgressDisplay,
 }
@@ -35,6 +37,7 @@ impl Generator {
         file_list: Arc<Vec<FileEntry>>,
         seed: i32,
         permits: Arc<Semaphore>,
+        outstanding: Arc<Outstanding>,
         basis_rx: mpsc::Receiver<(u32, File)>,
         pb: ProgressDisplay,
     ) -> Self {
@@ -43,6 +46,7 @@ impl Generator {
             file_list,
             seed,
             permits,
+            outstanding,
             basis_rx,
             pb,
         }
@@ -93,7 +97,7 @@ impl Generator {
         let mut async_it = stream::iter(it);
 
         loop {
-            // NOTE: permits are refilled after the corresponding files are received.
+            // NOTE: permits are refilled after the corresponding files are received or skipped.
             self.permits.acquire().await?.forget();
 
             tokio::select! { biased;
@@ -102,10 +106,10 @@ impl Generator {
                     let path = Path::new(OsStr::from_bytes(&entry.name));
 
                     debug!(?path, idx, "requesting partial file");
+                    self.pb.inc_pending(1);
+                    self.outstanding.requested(idx, true);
                     self.write_u32_le(idx).await?;
                     self.generate_and_send_sums(file).await?;
-
-                    self.pb.inc_pending(1);
                 }
                 Some(item) = async_it.next() => {
                     #[allow(clippy::cast_sign_loss)]
@@ -114,10 +118,10 @@ impl Generator {
                     let path = Path::new(OsStr::from_bytes(&entry.name));
 
                     debug!(?path, idx, "requesting full file");
+                    self.pb.inc_pending(1);
+                    self.outstanding.requested(idx, false);
                     self.write_u32_le(idx).await?;
                     SumHead::default().write_to(&mut **self).await?;
-
-                    self.pb.inc_pending(1);
                 }
                 else => {
                     break;
