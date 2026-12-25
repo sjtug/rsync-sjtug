@@ -4,6 +4,7 @@
 //! sends the motd message, and client sends the module name, path name, options, and filter rules.
 
 use std::fmt::{Debug, Formatter};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose;
@@ -19,6 +20,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::rsync::envelope::EnvelopeRead;
 use crate::rsync::filter::Rule;
+use crate::rsync::idle_timeout::IdleTimeout;
 use crate::rsync::mux_conn::MuxConn;
 use crate::rsync::version::{SUPPORTED_VERSION, Version};
 
@@ -68,15 +70,15 @@ impl Auth {
 #[derive(Debug)]
 pub struct HandshakeConn {
     pub tx: OwnedWriteHalf,
-    pub rx: BufReader<OwnedReadHalf>,
+    pub rx: BufReader<IdleTimeout<OwnedReadHalf>>,
 }
 
 impl HandshakeConn {
-    pub fn new(stream: TcpStream) -> Self {
+    pub fn new(stream: TcpStream, timeout: Option<Duration>) -> Self {
         let (rx, tx) = stream.into_split();
         Self {
             tx,
-            rx: BufReader::with_capacity(256 * 1024, rx),
+            rx: BufReader::with_capacity(256 * 1024, IdleTimeout::new(rx, timeout)),
         }
     }
 
@@ -103,7 +105,9 @@ impl HandshakeConn {
         debug!("reading motd");
         loop {
             let mut line = String::new();
-            (&mut self.rx).take(1024).read_line(&mut line).await?;
+            if (&mut self.rx).take(1024).read_line(&mut line).await? == 0 {
+                bail!("server closed connection during handshake");
+            }
 
             if line.starts_with("@ERROR") {
                 bail!("server error: {}", line);
@@ -142,5 +146,40 @@ impl HandshakeConn {
         let rx = EnvelopeRead::new(self.rx);
 
         Ok(MuxConn::new(self.tx, rx, seed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    use crate::rsync::handshake::{Auth, HandshakeConn};
+
+    #[tokio::test]
+    async fn must_fail_when_server_closes_after_module_list() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await;
+        let (mut server, _) = listener.accept().await.unwrap();
+        server
+            .write_all(b"@RSYNCD: 31.0\nmod\tcomment\n@RSYNCD: EXIT\n")
+            .await
+            .unwrap();
+        server.shutdown().await.unwrap();
+
+        let auth = Auth {
+            username: String::new(),
+            password: String::new(),
+        };
+        let mut conn = HandshakeConn::new(client.unwrap(), None);
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            conn.start_inband_exchange("", "", auth),
+        )
+        .await
+        .expect("handshake hangs");
+        assert!(result.is_err());
     }
 }
