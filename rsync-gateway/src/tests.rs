@@ -291,6 +291,11 @@ mod db_required {
             );
         }
 
+        // Directories should be redirected to have a trailing slash.
+        let req = test::TestRequest::get().uri("/test/devel:").to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.headers().get("Location").unwrap(), "./devel:/");
+
         // Files that don't exist should return 404.
         let req = test::TestRequest::get().uri("/test/b").to_request();
         let resp = test::call_service(&app, req).await;
