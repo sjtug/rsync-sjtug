@@ -25,7 +25,8 @@ use rsync_core::pg_lock::PgLock;
 use rsync_core::s3::{S3Opts, build_operator};
 
 use crate::pg::{
-    analyse_objects, create_fl_table, drop_fl_table, insert_file_list_to_db, update_parent_ids,
+    analyse_objects, create_fl_table, drop_fl_table, insert_file_list_to_db, retire_newer_partials,
+    update_parent_ids,
 };
 use crate::plan::{diff_and_apply, matches_latest_live_revision};
 use crate::rsync::{TaskBuilders, finalize, start_handshake};
@@ -81,6 +82,7 @@ async fn main() -> Result<()> {
             "file list matches latest live revision; skipping no-op revision creation."
         );
         let stats = conn.finish_empty_transfer().await;
+        retire_newer_partials(namespace, live_rev, &mut db_conn).await?;
         drop_fl_table(namespace, &mut db_conn).await?;
         system_guard.unlock().await?;
         ns_guard.unlock().await?;
