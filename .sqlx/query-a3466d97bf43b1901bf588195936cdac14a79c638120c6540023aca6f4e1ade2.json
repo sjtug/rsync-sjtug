@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT blake2b AS \"blake2b!\" FROM objects WHERE blake2b IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "blake2b!",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "objects",
+            "name": "blake2b"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "a3466d97bf43b1901bf588195936cdac14a79c638120c6540023aca6f4e1ade2"
+}

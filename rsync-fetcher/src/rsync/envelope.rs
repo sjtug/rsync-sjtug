@@ -6,11 +6,14 @@
 //! Adopted from arrsync.
 
 use std::pin::Pin;
-use std::task::Poll;
+use std::sync::Arc;
+use std::task::{Poll, ready};
 
 use eyre::Result;
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, ReadBuf};
 use tracing::{trace, warn};
+
+use crate::rsync::outstanding::Outstanding;
 
 /// Strips rsync data frame headers and prints non-data frames as warning messages
 #[derive(Debug)]
@@ -20,6 +23,7 @@ pub struct EnvelopeRead<T: AsyncBufRead + Unpin> {
     frame_remaining: usize,
     pending_error: Option<(u8, Vec<u8>)>,
     pending_header: Option<([u8; 4], u8)>,
+    outstanding: Option<Arc<Outstanding>>,
 }
 
 impl<T: AsyncBufRead + Unpin> EnvelopeRead<T> {
@@ -29,13 +33,19 @@ impl<T: AsyncBufRead + Unpin> EnvelopeRead<T> {
             frame_remaining: 0,
             pending_error: None,
             pending_header: None,
+            outstanding: None,
         }
     }
 
+    /// Report sender warnings to `outstanding`.
+    pub fn track_outstanding(&mut self, outstanding: Arc<Outstanding>) {
+        self.outstanding = Some(outstanding);
+    }
+
+    /// Read the pending non-data frame. `Ok` means it was a warning and has been consumed.
     fn poll_err(
         mut self: Pin<&mut Self>,
         ctx: &mut std::task::Context<'_>,
-        repoll_buf: &mut ReadBuf,
     ) -> Poll<Result<(), std::io::Error>> {
         while self.frame_remaining > 0 {
             let mut pe = self
@@ -66,11 +76,14 @@ impl<T: AsyncBufRead + Unpin> EnvelopeRead<T> {
             .unwrap_or(&msg)
             .to_owned();
         let e = match typ {
-            8 => {
+            // MPLEX_BASE (7) + FERROR_XFER (1) or FINFO (2). Protocols below 30 send warnings as FINFO.
+            8 | 9 => {
                 warn!("Sender: {}", msg);
-                return self.poll_read(ctx, repoll_buf);
+                if let Some(outstanding) = &self.outstanding {
+                    outstanding.warned(&msg);
+                }
+                return Poll::Ready(Ok(()));
             }
-            1 => eyre::eyre!("Server error: {}", msg),
             t => eyre::eyre!("Unknown error {}: {}", t, msg),
         };
         Poll::Ready(Err(std::io::Error::new(
@@ -88,7 +101,7 @@ impl<T: AsyncBufRead + Unpin> AsyncRead for EnvelopeRead<T> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
         if self.pending_error.is_some() {
-            return self.poll_err(ctx, buf);
+            ready!(self.as_mut().poll_err(ctx))?;
         }
         while self.frame_remaining == 0 {
             let no_pending_header = self.pending_header.is_none();
@@ -128,7 +141,7 @@ impl<T: AsyncBufRead + Unpin> AsyncRead for EnvelopeRead<T> {
                             t => {
                                 let errbuf = vec![0; self.frame_remaining];
                                 self.pending_error = Some((t, errbuf));
-                                return self.poll_err(ctx, buf);
+                                ready!(self.as_mut().poll_err(ctx))?;
                             }
                         };
                     }
@@ -164,3 +177,43 @@ pub trait RsyncReadExt: AsyncRead + Unpin {
 }
 
 impl<T: AsyncRead + Unpin> RsyncReadExt for T {}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, BufReader};
+
+    use super::EnvelopeRead;
+
+    fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+        let header = u32::try_from(body.len()).unwrap() | u32::from(tag) << 24;
+        [&header.to_le_bytes(), body].concat()
+    }
+
+    async fn read<const N: usize>(stream: &[u8]) -> std::io::Result<[u8; N]> {
+        let mut out = [0; N];
+        EnvelopeRead::new(BufReader::new(stream))
+            .read_exact(&mut out)
+            .await?;
+        Ok(out)
+    }
+
+    #[tokio::test]
+    async fn must_only_tolerate_sender_messages() {
+        for (tag, ok) in [(8, true), (9, true), (10, false)] {
+            let stream = [
+                frame(7, b"a"),
+                frame(tag, b"directory has vanished"),
+                frame(7, b"b"),
+            ]
+            .concat();
+            assert_eq!(read(&stream).await.ok(), ok.then_some(*b"ab"));
+        }
+    }
+
+    #[tokio::test]
+    async fn must_not_overflow_stack_on_many_warnings() {
+        let mut stream = frame(8, b"opendir failed\n").repeat(200_000);
+        stream.extend(frame(7, b"data"));
+        assert_eq!(read(&stream).await.unwrap(), *b"data");
+    }
+}

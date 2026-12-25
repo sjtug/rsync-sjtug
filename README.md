@@ -52,8 +52,9 @@ versions older than 2.6.0 are supported.
     ```bash
     $ RUST_LOG=info RUST_BACKTRACE=1 AWS_ACCESS_KEY_ID=<ID> AWS_SECRET_ACCESS_KEY=<KEY> \
       rsync-gc \
-        --s3-url https://s3_api_endpoint --s3-region region --s3-bucket bucket --s3-prefix repo_name \
-        --pg-url postgres://user@localhost/db
+        --s3-url https://s3_api_endpoint --s3-region region --s3-bucket bucket --s3-prefix prefix \
+        --pg-url postgres://user@localhost/db \
+        --namespace repo_name
     ```
    > It's recommended to keep at least 2 revisions in case a gateway is still using an old revision.
 
@@ -63,7 +64,13 @@ File data and their metadata are stored separately.
 
 ### Data
 
-Files are stored in S3 storage, named by their blake2b-160 hash (`<prefix>/<namespace>/<hash>`).
+Files are stored in S3 storage, named by their blake2b-160 hash (`<prefix>/<hash>`).
+
+Each repository needs its own prefix, and all commands must use the same one. Garbage collection only knows the files of
+one repository, so it would delete files that others still use from a shared prefix.
+
+A fetch that is killed can leave files behind that no revision refers to. Run `rsync-gc --sweep` occasionally to delete
+them, and set a bucket lifecycle rule that aborts incomplete multipart uploads.
 
 ### Metadata
 

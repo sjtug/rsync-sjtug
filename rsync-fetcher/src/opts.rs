@@ -44,6 +44,9 @@ pub struct Opts {
     /// Disable delta transfer.
     #[clap(long)]
     pub no_delta: bool,
+    /// Abort if the rsync server sends no data for this many seconds. 0 disables the timeout.
+    #[clap(long, default_value = "1800")]
+    pub timeout: u64,
     /// Temporary directory.
     #[clap(long, default_value = "/tmp")]
     pub tmp_path: PathBuf,
