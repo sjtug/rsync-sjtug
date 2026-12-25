@@ -46,6 +46,7 @@ pub enum Resolved {
 }
 
 /// Resolve a path to a result that can be rendered or redirected to.
+#[allow(clippy::too_many_arguments)]
 #[instrument(skip(path, db, op), fields(path = % String::from_utf8_lossy(path)))]
 pub async fn resolve<'a>(
     namespace: &str,
@@ -53,6 +54,7 @@ pub async fn resolve<'a>(
     revision: i32,
     s3_prefix: &str,
     list_hidden: bool,
+    head: bool,
     db: impl Acquire<'a, Database = Postgres> + Clone,
     op: &Operator,
 ) -> Result<Resolved> {
@@ -74,10 +76,16 @@ pub async fn resolve<'a>(
             };
             // Expire the pre-signed URL halfway through its lifetime.
             let expired_at = Instant::now() + PRESIGN_TIMEOUT / 2;
-            let presigned = op
-                .presign_read_with(&s3_path, PRESIGN_TIMEOUT)
-                .override_content_disposition(&content_disposition)
-                .await?;
+            // The signature covers the method.
+            let presigned = if head {
+                op.presign_stat_with(&s3_path, PRESIGN_TIMEOUT)
+                    .override_content_disposition(&content_disposition)
+                    .await?
+            } else {
+                op.presign_read_with(&s3_path, PRESIGN_TIMEOUT)
+                    .override_content_disposition(&content_disposition)
+                    .await?
+            };
             counter!(COUNTER_RESOLVED_REGULAR).increment(1);
             Resolved::Regular {
                 url: presigned.uri().to_string(),

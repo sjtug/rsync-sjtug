@@ -45,7 +45,9 @@ mod db_required {
     use eyre::Result;
     use http::{Method, Uri};
     use maplit::btreemap;
-    use opendal::raw::{Access, AccessorInfo, OpPresign, PresignedRequest, RpPresign};
+    use opendal::raw::{
+        Access, AccessorInfo, OpPresign, PresignOperation, PresignedRequest, RpPresign,
+    };
     use opendal::{Builder, Capability, ErrorKind, Operator, Scheme};
     use sqlx::PgPool;
     use tracing_actix_web::TracingLogger;
@@ -105,13 +107,17 @@ mod db_required {
                 });
             Arc::new(am)
         }
-        async fn presign(&self, path: &str, _: OpPresign) -> opendal::Result<RpPresign> {
+        async fn presign(&self, path: &str, args: OpPresign) -> opendal::Result<RpPresign> {
             let Some(uri) = self.path_to_presign.get(path) else {
                 return Err(opendal::Error::new(ErrorKind::NotFound, "not found"));
             };
+            let (method, uri) = match args.operation() {
+                PresignOperation::Stat(_) => (Method::HEAD, format!("{uri}head").parse().unwrap()),
+                _ => (Method::GET, uri.clone()),
+            };
             Ok(RpPresign::new(PresignedRequest::new(
-                Method::GET,
-                uri.clone(),
+                method,
+                uri,
                 Default::default(),
             )))
         }
@@ -288,6 +294,18 @@ mod db_required {
             assert_eq!(
                 resp.headers().get("Location").unwrap(),
                 &format!("test://{:x}/", hex.as_hex())
+            );
+        }
+
+        // HEAD requests need their own signature.
+        for (method, suffix) in [(Method::GET, ""), (Method::HEAD, "head")] {
+            let req = test::TestRequest::with_uri("/test/a/b")
+                .method(method.as_str().parse().unwrap())
+                .to_request();
+            let resp = test::call_service(&app, req).await;
+            assert_eq!(
+                resp.headers().get("Location").unwrap(),
+                &format!("test://{:x}/{suffix}", [0; 20].as_hex())
             );
         }
 

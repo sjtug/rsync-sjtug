@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use actix_web::http::Method;
 use actix_web::http::header::{AcceptLanguage, Preference};
 use actix_web::web::{Data, Header};
 use actix_web::{Either, HttpRequest, Responder};
@@ -90,7 +91,8 @@ pub async fn main_handler(
     };
 
     // The cache may be replaced after the revision is read, so entries must not outlive theirs.
-    let cache_key = [format!("{revision}/").as_bytes(), &path].concat();
+    let head = req.method() == Method::HEAD;
+    let cache_key = [format!("{revision}/{}/", req.method()).as_bytes(), &path].concat();
     let query_start = Instant::now();
     let resolved = match cache
         .get_or_insert(
@@ -101,6 +103,7 @@ pub async fn main_handler(
                 revision,
                 s3_prefix,
                 *list_hidden,
+                head,
                 &**db,
                 &op,
             )
