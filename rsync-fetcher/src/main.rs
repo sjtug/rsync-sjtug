@@ -48,9 +48,9 @@ mod utils;
 #[tokio::main]
 async fn main() -> Result<()> {
     init_color_eyre()?;
+    drop(dotenvy::dotenv());
     init_logger(LogTarget::Stderr, LogFormat::Human);
 
-    drop(dotenvy::dotenv());
     let (opts, rsync_opts) = opts::parse();
     let s3_opts = S3Opts::from(&opts);
     let namespace = &opts.namespace;

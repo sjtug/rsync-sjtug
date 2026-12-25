@@ -41,9 +41,9 @@ mod tests;
 #[tokio::main]
 async fn main() -> Result<()> {
     init_color_eyre()?;
+    drop(dotenvy::dotenv());
     init_logger(LogTarget::Stderr, LogFormat::Human);
 
-    drop(dotenvy::dotenv());
     let opts = Opts::parse();
     let namespace = &opts.namespace;
 

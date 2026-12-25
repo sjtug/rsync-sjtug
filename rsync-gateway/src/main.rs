@@ -49,6 +49,7 @@ rust_i18n::i18n!();
 #[actix_web::main]
 pub async fn main() -> Result<()> {
     init_color_eyre()?;
+    drop(dotenvy::dotenv());
     let mut logger_handle = init_logger(LogTarget::Stderr, LogFormat::Human);
 
     let opts = Opts::parse();
@@ -65,7 +66,6 @@ pub async fn main() -> Result<()> {
 
     let metrics_handle = init_metrics()?;
 
-    drop(dotenvy::dotenv());
     let cfg = load_config(&opts.config)?;
     logger_handle.set_target_format(cfg.log.target.clone(), cfg.log.format);
     validate_config(&cfg)?;
