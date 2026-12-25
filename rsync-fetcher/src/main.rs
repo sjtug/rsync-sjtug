@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use eyre::{Context, Result};
+use eyre::{Context, Result, eyre};
 use futures::FutureExt;
 use sqlx::PgPool;
 use tokio::sync::mpsc;
@@ -23,6 +23,7 @@ use rsync_core::pg::{
 };
 use rsync_core::pg_lock::PgLock;
 use rsync_core::s3::{S3Opts, build_operator};
+use rsync_core::utils::AbortJoinHandle;
 
 use crate::pg::{
     analyse_objects, create_fl_table, drop_fl_table, insert_file_list_to_db, retire_newer_partials,
@@ -30,7 +31,7 @@ use crate::pg::{
 };
 use crate::plan::{diff_and_apply, matches_latest_live_revision};
 use crate::rsync::{TaskBuilders, finalize, start_handshake};
-use crate::utils::{flatten_err, plan_stat};
+use crate::utils::{flatten_err, plan_stat, terminated};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -132,20 +133,33 @@ async fn main() -> Result<()> {
     info!(?stat, "transfer plan stat.");
     progress.set_length(stat.total_bytes);
     let transfer_items = Arc::new(transfer_items);
-    let ((), mut generator, mut receiver, ()) = tokio::try_join!(
-        tokio::spawn({
-            let transfer_items = transfer_items.clone();
-            async move { downloader.tasks(&transfer_items).await }
-        })
-        .map(flatten_err),
-        tokio::spawn({
-            let transfer_items = transfer_items.clone();
-            async move { generator.generate_task(&transfer_items).await }
-        })
-        .map(flatten_err),
-        tokio::spawn(receiver.recv_task()).map(flatten_err),
-        tokio::spawn(uploader.upload_tasks()).map(flatten_err),
-    )?;
+    let transfer = async {
+        tokio::try_join!(
+            AbortJoinHandle::new(tokio::spawn({
+                let transfer_items = transfer_items.clone();
+                async move { downloader.tasks(&transfer_items).await }
+            }))
+            .map(flatten_err),
+            AbortJoinHandle::new(tokio::spawn({
+                let transfer_items = transfer_items.clone();
+                async move { generator.generate_task(&transfer_items).await }
+            }))
+            .map(flatten_err),
+            AbortJoinHandle::new(tokio::spawn(receiver.recv_task())).map(flatten_err),
+            AbortJoinHandle::new(tokio::spawn(uploader.upload_tasks())).map(flatten_err),
+        )
+    };
+    let transferred = tokio::select! {
+        result = transfer => result,
+        result = terminated() => Err(result.map_or_else(Into::into, |()| eyre!("terminated by signal"))),
+    };
+
+    // Even if the transfer failed: GC can only find uploaded objects through their metadata. An
+    // insertion error comes first because it also fails the transfer.
+    info!("waiting for database insertion to finish.");
+    insert_handle.await??;
+    let ((), mut generator, mut receiver, ()) = transferred?;
+
     progress.finalize().await?;
     let missing = transfer_items.len().saturating_sub(receiver.received());
     if missing > 0 {
@@ -154,9 +168,6 @@ async fn main() -> Result<()> {
             "server did not send some listed files; publishing without them."
         );
     }
-
-    info!("waiting for database insertion to finish.");
-    insert_handle.await??;
 
     info!("generating index for directory listing.");
     analyse_objects(&mut db_conn).await?;
