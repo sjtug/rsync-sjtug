@@ -10,7 +10,7 @@ use eyre::{Result, bail};
 use indicatif::ProgressBar;
 use tokio::io::{AsyncReadExt, BufReader};
 use tokio::net::tcp::OwnedReadHalf;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::rsync::envelope::{EnvelopeRead, RsyncReadExt};
 
@@ -94,7 +94,11 @@ impl EnvelopeRead<BufReader<OwnedReadHalf>> {
         // enveloped_conn.consume_uid_mapping().await?;
         let io_errors = self.read_i32_le().await?;
         if io_errors != 0 {
-            warn!("server reported IO errors: {}", io_errors);
+            error!(
+                io_errors,
+                "server reported IO errors; file list may be incomplete, and files missing from it \
+                will no longer be served."
+            );
         }
 
         Ok(list)
