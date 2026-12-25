@@ -95,7 +95,12 @@ async fn main() -> Result<()> {
     // 1. diff files to be transferred
     // 2. copy unchanged entries from live indices to partial index
     // 3. copy directories and symlinks from file list to partial index.
-    let (copied, transfer_items) = diff_and_apply(namespace, revision, &*pool).await?;
+    let (copied, mut transfer_items) = diff_and_apply(namespace, revision, &*pool).await?;
+    if opts.no_delta {
+        for item in &mut transfer_items {
+            item.blake2b = None;
+        }
+    }
     info!(
         downloads=%transfer_items.len(),
         copied,
