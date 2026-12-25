@@ -211,6 +211,8 @@ nix2container.buildImage {
       }"
     ];
     ExposedPorts."5432/tcp" = { };
+    # SIGTERM waits for all clients to disconnect, which the gateway never does.
+    StopSignal = "SIGINT";
     User = "0";
     Volumes."/var/lib/postgresql/data" = { };
     WorkingDir = "/";
