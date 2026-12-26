@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use eyre::{Context, ContextCompat, Result, bail};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -23,7 +21,6 @@ pub mod file_list;
 pub mod filter;
 mod generator;
 mod handshake;
-mod idle_timeout;
 mod mux_conn;
 mod outstanding;
 mod progress_display;
@@ -90,26 +87,20 @@ async fn connect_with_proxy(target: &str) -> Result<TcpStream> {
     }
 }
 
-pub async fn start_handshake(url: &Url, timeout: Option<Duration>) -> Result<HandshakeConn> {
+pub async fn start_handshake(url: &Url) -> Result<HandshakeConn> {
     let port = url.port().unwrap_or(873);
     let path = url.path().trim_start_matches('/');
     let auth = Auth::from_url_and_env(url);
     let module = path.split('/').next().context("empty remote path")?;
 
-    let target = format!(
+    let stream = connect_with_proxy(&format!(
         "{}:{}",
         url.host_str().context("missing remote host")?,
         port
-    );
-    let connect = connect_with_proxy(&target);
-    let stream = match timeout {
-        Some(timeout) => tokio::time::timeout(timeout, connect)
-            .await
-            .context("timed out connecting to rsync server")??,
-        None => connect.await?,
-    };
+    ))
+    .await?;
 
-    let mut handshake = HandshakeConn::new(stream, timeout);
+    let mut handshake = HandshakeConn::new(stream);
     handshake.start_inband_exchange(module, path, auth).await?;
 
     Ok(handshake)
