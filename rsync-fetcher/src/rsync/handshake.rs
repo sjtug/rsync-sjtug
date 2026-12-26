@@ -6,7 +6,6 @@
 use std::ffi::OsStr;
 use std::fmt::{Debug, Formatter};
 use std::os::unix::ffi::OsStrExt;
-use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose;
@@ -23,7 +22,6 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::rsync::envelope::EnvelopeRead;
 use crate::rsync::filter::Rule;
-use crate::rsync::idle_timeout::IdleTimeout;
 use crate::rsync::mux_conn::MuxConn;
 use crate::rsync::version::{SUPPORTED_VERSION, Version};
 
@@ -77,15 +75,15 @@ pub fn decode(s: &str) -> String {
 #[derive(Debug)]
 pub struct HandshakeConn {
     pub tx: OwnedWriteHalf,
-    pub rx: BufReader<IdleTimeout<OwnedReadHalf>>,
+    pub rx: BufReader<OwnedReadHalf>,
 }
 
 impl HandshakeConn {
-    pub fn new(stream: TcpStream, timeout: Option<Duration>) -> Self {
+    pub fn new(stream: TcpStream) -> Self {
         let (rx, tx) = stream.into_split();
         Self {
             tx,
-            rx: BufReader::with_capacity(256 * 1024, IdleTimeout::new(rx, timeout)),
+            rx: BufReader::with_capacity(256 * 1024, rx),
         }
     }
 
@@ -196,7 +194,7 @@ mod tests {
             username: String::new(),
             password: String::new(),
         };
-        let mut conn = HandshakeConn::new(client.unwrap(), None);
+        let mut conn = HandshakeConn::new(client.unwrap());
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             conn.start_inband_exchange(OsStr::new(""), OsStr::new(""), auth),
