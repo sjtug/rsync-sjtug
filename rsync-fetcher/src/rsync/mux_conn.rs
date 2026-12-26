@@ -4,8 +4,8 @@ use std::sync::Arc;
 use eyre::{Context, Result, ensure};
 use opendal::Operator;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::sync::{Semaphore, mpsc};
 
 use rsync_core::metadata::Metadata;
@@ -15,7 +15,7 @@ use crate::rsync::downloader::Downloader;
 use crate::rsync::envelope::EnvelopeRead;
 use crate::rsync::file_list::FileEntry;
 use crate::rsync::generator::Generator;
-use crate::rsync::idle_timeout::IdleTimeout;
+use crate::rsync::idle_timeout::ServerReader;
 use crate::rsync::outstanding::Outstanding;
 use crate::rsync::progress_display::ProgressDisplay;
 use crate::rsync::receiver::Receiver;
@@ -25,16 +25,12 @@ use crate::rsync::{TaskBuilders, finalize};
 
 pub struct MuxConn {
     tx: OwnedWriteHalf,
-    rx: EnvelopeRead<BufReader<IdleTimeout<OwnedReadHalf>>>,
+    rx: EnvelopeRead<ServerReader>,
     seed: i32,
 }
 
 impl MuxConn {
-    pub const fn new(
-        tx: OwnedWriteHalf,
-        rx: EnvelopeRead<BufReader<IdleTimeout<OwnedReadHalf>>>,
-        seed: i32,
-    ) -> Self {
+    pub const fn new(tx: OwnedWriteHalf, rx: EnvelopeRead<ServerReader>, seed: i32) -> Self {
         Self { tx, rx, seed }
     }
     pub async fn recv_file_list(&mut self) -> Result<Vec<FileEntry>> {

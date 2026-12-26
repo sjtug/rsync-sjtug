@@ -13,14 +13,14 @@ use eyre::{Result, bail};
 use md4::Md4;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::tcp::OwnedWriteHalf;
 use tracing::{debug, instrument};
 use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::rsync::envelope::EnvelopeRead;
 use crate::rsync::filter::Rule;
-use crate::rsync::idle_timeout::IdleTimeout;
+use crate::rsync::idle_timeout::{IdleTimeout, ServerReader};
 use crate::rsync::mux_conn::MuxConn;
 use crate::rsync::version::{SUPPORTED_VERSION, Version};
 
@@ -70,7 +70,7 @@ impl Auth {
 #[derive(Debug)]
 pub struct HandshakeConn {
     pub tx: OwnedWriteHalf,
-    pub rx: BufReader<IdleTimeout<OwnedReadHalf>>,
+    pub rx: ServerReader,
 }
 
 impl HandshakeConn {

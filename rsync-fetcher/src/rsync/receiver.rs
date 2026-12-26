@@ -12,21 +12,20 @@ use eyre::{Result, ensure};
 use md4::Md4;
 use tempfile::{TempDir, TempPath, tempfile_in};
 use tokio::fs;
-use tokio::io::{AsyncReadExt, BufReader};
-use tokio::net::tcp::OwnedReadHalf;
+use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tracing::{debug, info, instrument};
 
 use crate::rsync::checksum::SumHead;
 use crate::rsync::envelope::EnvelopeRead;
 use crate::rsync::file_list::FileEntry;
-use crate::rsync::idle_timeout::IdleTimeout;
+use crate::rsync::idle_timeout::ServerReader;
 use crate::rsync::outstanding::Outstanding;
 use crate::rsync::progress_display::ProgressDisplay;
 use crate::rsync::uploader::UploadTask;
 
 pub struct Receiver {
-    rx: EnvelopeRead<BufReader<IdleTimeout<OwnedReadHalf>>>,
+    rx: EnvelopeRead<ServerReader>,
     upload_tx: Option<flume::Sender<UploadTask>>,
     file_list: Arc<Vec<FileEntry>>,
     seed: i32,
@@ -38,7 +37,7 @@ pub struct Receiver {
 
 impl Receiver {
     pub const fn new(
-        rx: EnvelopeRead<BufReader<IdleTimeout<OwnedReadHalf>>>,
+        rx: EnvelopeRead<ServerReader>,
         upload_tx: flume::Sender<UploadTask>,
         file_list: Arc<Vec<FileEntry>>,
         seed: i32,
@@ -65,7 +64,7 @@ impl Receiver {
 }
 
 impl Deref for Receiver {
-    type Target = EnvelopeRead<BufReader<IdleTimeout<OwnedReadHalf>>>;
+    type Target = EnvelopeRead<ServerReader>;
 
     fn deref(&self) -> &Self::Target {
         &self.rx
