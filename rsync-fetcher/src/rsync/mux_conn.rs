@@ -15,7 +15,6 @@ use crate::rsync::downloader::Downloader;
 use crate::rsync::envelope::EnvelopeRead;
 use crate::rsync::file_list::FileEntry;
 use crate::rsync::generator::Generator;
-use crate::rsync::idle_timeout::IdleTimeout;
 use crate::rsync::outstanding::Outstanding;
 use crate::rsync::progress_display::ProgressDisplay;
 use crate::rsync::receiver::Receiver;
@@ -25,14 +24,14 @@ use crate::rsync::{TaskBuilders, finalize};
 
 pub struct MuxConn {
     tx: OwnedWriteHalf,
-    rx: EnvelopeRead<BufReader<IdleTimeout<OwnedReadHalf>>>,
+    rx: EnvelopeRead<BufReader<OwnedReadHalf>>,
     seed: i32,
 }
 
 impl MuxConn {
     pub const fn new(
         tx: OwnedWriteHalf,
-        rx: EnvelopeRead<BufReader<IdleTimeout<OwnedReadHalf>>>,
+        rx: EnvelopeRead<BufReader<OwnedReadHalf>>,
         seed: i32,
     ) -> Self {
         Self { tx, rx, seed }
@@ -87,10 +86,9 @@ impl MuxConn {
             self.tx,
             file_list.clone(),
             self.seed,
-            permits.clone(),
+            permits,
             outstanding.clone(),
             basis_rx,
-            progress.clone(),
         );
         let receiver = Receiver::new(
             self.rx,
@@ -98,7 +96,6 @@ impl MuxConn {
             file_list.clone(),
             self.seed,
             basis_dir,
-            permits,
             outstanding,
             progress.clone(),
         );
@@ -127,15 +124,14 @@ mod tests {
     use crate::rsync::TaskBuilders;
     use crate::rsync::envelope::EnvelopeRead;
     use crate::rsync::file_list::FileEntry;
-    use crate::rsync::idle_timeout::IdleTimeout;
     use crate::rsync::mux_conn::MuxConn;
 
-    async fn connect(timeout: Option<Duration>) -> (MuxConn, TcpStream) {
+    async fn connect() -> (MuxConn, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).await;
         let (server, _) = listener.accept().await.unwrap();
         let (rx, tx) = client.unwrap().into_split();
-        let rx = EnvelopeRead::new(BufReader::new(IdleTimeout::new(rx, timeout)));
+        let rx = EnvelopeRead::new(BufReader::new(rx));
         (MuxConn::new(tx, rx, 0), server)
     }
 
@@ -146,35 +142,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn must_time_out_only_when_server_is_silent() {
-        const TIMEOUT: Duration = Duration::from_millis(500);
-
-        let (conn, _server) = connect(Some(TIMEOUT)).await;
-        let result = tokio::time::timeout(TIMEOUT * 20, conn.finish_empty_transfer()).await;
-        assert!(result.expect("transfer hangs").is_err());
-
-        let (conn, mut server) = connect(Some(TIMEOUT)).await;
-        let server = tokio::spawn(async move {
-            for _ in 0..15 {
-                tokio::time::sleep(TIMEOUT / 10).await;
-                send_frame(&mut server, 7, &[]).await; // keepalive
-            }
-            for v in [-1i32, -1, 1, 2, 3] {
-                send_frame(&mut server, 7, &v.to_le_bytes()).await;
-            }
-            for _ in 0..3 {
-                assert_eq!(server.read_i32_le().await.unwrap(), -1);
-            }
-        });
-        assert_eq!(conn.finish_empty_transfer().await.unwrap().size, 3);
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
     async fn must_finish_when_server_skips_every_file() {
         const FILES: u32 = 40; // more than BASIS_BUFFER_LIMIT
 
-        let (conn, mut server) = connect(None).await;
+        let (conn, mut server) = connect().await;
         let server = tokio::spawn(async move {
             for _ in 0..FILES {
                 server.read_u32_le().await.unwrap();

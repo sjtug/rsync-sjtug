@@ -17,7 +17,6 @@ use crate::plan::TransferItem;
 use crate::rsync::checksum::{SumHead, checksum_payload};
 use crate::rsync::file_list::FileEntry;
 use crate::rsync::outstanding::Outstanding;
-use crate::rsync::progress_display::ProgressDisplay;
 use crate::utils::ignore_mode;
 
 /// Generator sends requests to rsync server.
@@ -28,7 +27,6 @@ pub struct Generator {
     permits: Arc<Semaphore>,
     outstanding: Arc<Outstanding>,
     basis_rx: mpsc::Receiver<(u32, File)>,
-    pb: ProgressDisplay,
 }
 
 impl Generator {
@@ -39,7 +37,6 @@ impl Generator {
         permits: Arc<Semaphore>,
         outstanding: Arc<Outstanding>,
         basis_rx: mpsc::Receiver<(u32, File)>,
-        pb: ProgressDisplay,
     ) -> Self {
         Self {
             tx,
@@ -48,7 +45,6 @@ impl Generator {
             permits,
             outstanding,
             basis_rx,
-            pb,
         }
     }
 }
@@ -98,7 +94,7 @@ impl Generator {
 
         loop {
             // NOTE: permits are refilled after the corresponding files are received or skipped.
-            self.permits.acquire().await?.forget();
+            let permit = self.permits.acquire().await?;
 
             tokio::select! { biased;
                 Some((idx, file)) = self.basis_rx.recv() => {
@@ -106,7 +102,7 @@ impl Generator {
                     let path = Path::new(OsStr::from_bytes(&entry.name));
 
                     debug!(?path, idx, "requesting partial file");
-                    self.pb.inc_pending(1);
+                    permit.forget();
                     self.outstanding.requested(idx, true);
                     self.write_u32_le(idx).await?;
                     self.generate_and_send_sums(file).await?;
@@ -118,7 +114,7 @@ impl Generator {
                     let path = Path::new(OsStr::from_bytes(&entry.name));
 
                     debug!(?path, idx, "requesting full file");
-                    self.pb.inc_pending(1);
+                    permit.forget();
                     self.outstanding.requested(idx, false);
                     self.write_u32_le(idx).await?;
                     SumHead::default().write_to(&mut **self).await?;

@@ -14,39 +14,34 @@ use tempfile::{TempDir, TempPath, tempfile_in};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, BufReader};
 use tokio::net::tcp::OwnedReadHalf;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tracing::{debug, info, instrument};
 
 use crate::rsync::checksum::SumHead;
 use crate::rsync::envelope::EnvelopeRead;
 use crate::rsync::file_list::FileEntry;
-use crate::rsync::idle_timeout::IdleTimeout;
 use crate::rsync::outstanding::Outstanding;
 use crate::rsync::progress_display::ProgressDisplay;
 use crate::rsync::uploader::UploadTask;
 
 pub struct Receiver {
-    rx: EnvelopeRead<BufReader<IdleTimeout<OwnedReadHalf>>>,
+    rx: EnvelopeRead<BufReader<OwnedReadHalf>>,
     upload_tx: Option<flume::Sender<UploadTask>>,
     file_list: Arc<Vec<FileEntry>>,
     seed: i32,
     basis_dir: TempDir,
-    permits: Arc<Semaphore>,
     outstanding: Arc<Outstanding>,
     received: usize,
     pb: ProgressDisplay,
 }
 
 impl Receiver {
-    // We are fine with this because it's a private constructor.
-    #[allow(clippy::too_many_arguments)]
     pub const fn new(
-        rx: EnvelopeRead<BufReader<IdleTimeout<OwnedReadHalf>>>,
+        rx: EnvelopeRead<BufReader<OwnedReadHalf>>,
         upload_tx: flume::Sender<UploadTask>,
         file_list: Arc<Vec<FileEntry>>,
         seed: i32,
         basis_dir: TempDir,
-        permits: Arc<Semaphore>,
         outstanding: Arc<Outstanding>,
         pb: ProgressDisplay,
     ) -> Self {
@@ -56,7 +51,6 @@ impl Receiver {
             file_list,
             seed,
             basis_dir,
-            permits,
             outstanding,
             received: 0,
             pb,
@@ -70,7 +64,7 @@ impl Receiver {
 }
 
 impl Deref for Receiver {
-    type Target = EnvelopeRead<BufReader<IdleTimeout<OwnedReadHalf>>>;
+    type Target = EnvelopeRead<BufReader<OwnedReadHalf>>;
 
     fn deref(&self) -> &Self::Target {
         &self.rx
@@ -139,6 +133,7 @@ impl Receiver {
             let idx = self.read_i32_le().await?;
 
             if idx == -1 {
+                self.outstanding.finish_phase();
                 if phase == 0 {
                     phase += 1;
                     info!("recv file phase {}", phase);
@@ -174,10 +169,8 @@ impl Receiver {
             blake2b_hash,
         } = self.recv_data(basis_file).await?;
 
-        // Release permit.
-        self.permits.add_permits(1);
+        self.outstanding.finished();
         self.received += 1;
-        self.pb.dec_pending(1);
 
         self.upload_tx
             .as_ref()
