@@ -1,6 +1,5 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
-use std::time::Duration;
 
 use eyre::{Context, ContextCompat, Result, bail, ensure};
 use percent_encoding::percent_decode_str;
@@ -26,7 +25,6 @@ pub mod file_list;
 pub mod filter;
 mod generator;
 mod handshake;
-mod idle_timeout;
 mod mux_conn;
 mod outstanding;
 mod progress_display;
@@ -109,25 +107,19 @@ fn remote_path(url: &Url) -> Result<(OsString, OsString)> {
     Ok((OsString::from_vec(module), OsString::from_vec(path)))
 }
 
-pub async fn start_handshake(url: &Url, timeout: Option<Duration>) -> Result<HandshakeConn> {
+pub async fn start_handshake(url: &Url) -> Result<HandshakeConn> {
     let port = url.port().unwrap_or(873);
     let (module, path) = remote_path(url)?;
     let auth = Auth::from_url_and_env(url);
 
-    let target = format!(
+    let stream = connect_with_proxy(&format!(
         "{}:{}",
         url.host_str().context("missing remote host")?,
         port
-    );
-    let connect = connect_with_proxy(&target);
-    let stream = match timeout {
-        Some(timeout) => tokio::time::timeout(timeout, connect)
-            .await
-            .context("timed out connecting to rsync server")??,
-        None => connect.await?,
-    };
+    ))
+    .await?;
 
-    let mut handshake = HandshakeConn::new(stream, timeout);
+    let mut handshake = HandshakeConn::new(stream);
     handshake
         .start_inband_exchange(&module, &path, auth)
         .await?;
