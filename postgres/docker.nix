@@ -100,7 +100,7 @@ let
       # Set up in a subdirectory, so that an interrupted setup starts over.
       init="$PGDATA/.init"
       if [ ! -s "$PGDATA/PG_VERSION" ]; then
-        if [ ! -e "$init/.ready" ]; then
+        if [ ! -e "$init/.ready" ] || [ ! -s "$init/PG_VERSION" ]; then
           rm -rf "$init"
           initdb -D "$init" --username="$POSTGRES_USER"
           cat >> "$init/pg_hba.conf" <<'EOF'
@@ -127,12 +127,24 @@ let
           sync
         fi
 
-        # PG_VERSION must be last because it marks the setup as complete.
+        # Resume a partial move. Only entries still in .init can collide with
+        # leftovers from an older attempt. Preserve them rather than wiping PGDATA.
+        backup=
         for file in "$init"/*; do
-          [ "$file" = "$init/PG_VERSION" ] || mv "$file" "$PGDATA/"
+          [ "$file" != "$init/PG_VERSION" ] || continue
+          dest="$PGDATA/''${file##*/}"
+          if [ -e "$dest" ] || [ -L "$dest" ]; then
+            if [ -z "$backup" ]; then
+              backup=$(mktemp -d "$PGDATA/.incomplete.XXXXXXXX")
+              echo "Moving conflicting database files to $backup" >&2
+            fi
+            mv -- "$dest" "$backup/"
+          fi
+          mv -T -- "$file" "$dest"
         done
+        # PG_VERSION must be last because it marks the setup as complete.
         sync
-        mv "$init/PG_VERSION" "$PGDATA/"
+        mv -T -- "$init/PG_VERSION" "$PGDATA/PG_VERSION"
       fi
       rm -rf "$init"
 
