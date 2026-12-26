@@ -94,7 +94,8 @@ async fn main() -> Result<()> {
         );
 
         info!("looking for orphaned objects...");
-        let known = known_hashes(ns_guard.conn()).await?;
+        // All stale revisions are gone and the namespace lock prevents new ones.
+        let known = known_hashes(&plan.keep_revs, ns_guard.conn()).await?;
         let (orphans, bytes) =
             list_orphans(&op, &opts.s3_prefix, &known, Utc::now() - SWEEP_MIN_AGE).await?;
         bulk_delete_objs(&op, &opts, &orphans, &mut ns_guard).await?;
