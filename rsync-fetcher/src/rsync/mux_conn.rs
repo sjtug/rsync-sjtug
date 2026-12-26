@@ -87,10 +87,9 @@ impl MuxConn {
             self.tx,
             file_list.clone(),
             self.seed,
-            permits.clone(),
+            permits,
             outstanding.clone(),
             basis_rx,
-            progress.clone(),
         );
         let receiver = Receiver::new(
             self.rx,
@@ -98,7 +97,6 @@ impl MuxConn {
             file_list.clone(),
             self.seed,
             basis_dir,
-            permits,
             outstanding,
             progress.clone(),
         );
