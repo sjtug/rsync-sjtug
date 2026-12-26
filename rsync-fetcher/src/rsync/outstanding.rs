@@ -27,7 +27,9 @@ pub struct Outstanding {
 #[derive(Debug, Default)]
 struct Queue {
     requests: VecDeque<Request>,
-    receiving: Option<u32>,
+    receiving: bool,
+    /// Permits already returned for warnings that did not identify a request.
+    credit: usize,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -59,6 +61,7 @@ impl Outstanding {
     /// Must be called before the request is sent.
     pub fn requested(&self, idx: u32, has_basis: bool) {
         let mut queue = self.queue.lock().unwrap();
+        self.pb.inc_pending(1);
         queue.requests.push_back(Request { idx, has_basis });
     }
 
@@ -70,30 +73,58 @@ impl Outstanding {
             .iter()
             .position(|request| request.idx == idx)
             .context("server sent a file that was not requested")?;
-        for request in queue.requests.drain(..=pos).take(pos) {
-            self.discard(request);
+        for _ in 0..pos {
+            self.discard_front(&mut queue);
         }
-        queue.receiving = Some(idx);
-        drop(queue);
+        queue.requests.pop_front();
+        queue.receiving = true;
         Ok(())
     }
 
-    /// Releases a permit, because the warning may be the only answer to a request.
-    pub fn warned(&self, msg: &str) {
-        self.permits.add_permits(1);
-
+    pub fn finished(&self) {
         let mut queue = self.queue.lock().unwrap();
-        let names = |idx| mentions(msg, &self.file_list[idx as usize].name_lossy());
-        // Warnings can also be about the content of the file being received.
-        if queue.receiving.is_none_or(|idx| !names(idx))
-            && let Some(request) = queue.requests.pop_front_if(|request| names(request.idx))
-        {
-            self.discard(request);
+        debug_assert!(queue.receiving);
+        queue.receiving = false;
+        self.retire(&mut queue);
+    }
+
+    /// The phase marker confirms any remaining requests were skipped.
+    pub fn finish_phase(&self) {
+        let mut queue = self.queue.lock().unwrap();
+        while !queue.requests.is_empty() {
+            self.discard_front(&mut queue);
         }
     }
 
-    fn discard(&self, Request { idx, has_basis }: Request) {
+    pub fn warned(&self, msg: &str) {
+        let mut queue = self.queue.lock().unwrap();
+        // In-file warnings (e.g. read errors) are not answers to later requests.
+        if queue.receiving {
+            return;
+        }
+        if let Some(request) = queue.requests.front()
+            && mentions(msg, &self.file_list[request.idx as usize].name_lossy())
+        {
+            self.discard_front(&mut queue);
+        } else if queue.credit < queue.requests.len() {
+            // An unnamed warning may be the only answer. Let the generator make
+            // progress, but don't return the same permit again on confirmation.
+            queue.credit += 1;
+            self.permits.add_permits(1);
+        }
+    }
+
+    fn retire(&self, queue: &mut Queue) {
         self.pb.dec_pending(1);
+        if queue.credit > 0 {
+            queue.credit -= 1;
+        } else {
+            self.permits.add_permits(1);
+        }
+    }
+
+    fn discard_front(&self, queue: &mut Queue) {
+        let Request { idx, has_basis } = queue.requests.pop_front().unwrap();
         if has_basis {
             self.pb.dec_basis(1);
             let path = self.basis_path(&self.file_list[idx as usize].name);
@@ -101,6 +132,7 @@ impl Outstanding {
                 warn!(?path, ?e, "failed to remove basis of skipped file");
             }
         }
+        self.retire(queue);
     }
 }
 
@@ -133,6 +165,7 @@ mod tests {
             ProgressDisplay::new(),
         );
         for (idx, name) in (0..).zip(names) {
+            outstanding.pb.inc_basis(1);
             File::create(outstanding.basis_path(name.as_bytes())).unwrap();
             outstanding.requested(idx, true);
         }
@@ -147,5 +180,50 @@ mod tests {
         outstanding.answered(2).unwrap();
         assert_eq!(left(), [false, false, true, true]);
         assert!(outstanding.answered(0).is_err());
+        assert_eq!(permits.available_permits(), 2);
+        outstanding.finished();
+        assert_eq!(permits.available_permits(), 3);
+        outstanding.finish_phase();
+        assert_eq!(left(), [false, false, true, false]);
+        assert_eq!(permits.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn warnings_return_at_most_one_permit_per_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["Release", "dists/sid/Release", "last"]
+            .into_iter()
+            .zip(0..)
+            .map(|(name, idx)| FileEntry::regular(name.into(), 1, UNIX_EPOCH, idx))
+            .collect();
+        let permits = Arc::new(Semaphore::new(0));
+        let outstanding = Outstanding::new(
+            Arc::new(files),
+            dir.path().into(),
+            permits.clone(),
+            ProgressDisplay::new(),
+        );
+        let basis = outstanding.basis_path(b"dists/sid/Release");
+        outstanding.pb.inc_basis(1);
+        File::create(&basis).unwrap();
+        outstanding.warned("no requests yet");
+        outstanding.requested(0, false);
+        outstanding.requested(1, true);
+        outstanding.answered(0).unwrap();
+        outstanding.warned(r#"read error on "/Release""#);
+        outstanding.warned("more information");
+        assert_eq!(permits.available_permits(), 0);
+        outstanding.finished();
+        outstanding.warned(r#"file has vanished: "/dists/sid/Release""#);
+        assert!(!basis.exists());
+        assert_eq!(permits.available_permits(), 2);
+
+        outstanding.requested(2, false);
+        outstanding.warned("unnamed warning");
+        outstanding.warned("another warning");
+        assert_eq!(permits.available_permits(), 3);
+        outstanding.answered(2).unwrap();
+        outstanding.finished();
+        assert_eq!(permits.available_permits(), 3);
     }
 }

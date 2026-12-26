@@ -154,15 +154,21 @@ pub async fn has_live_revision<'a>(
     Ok(latest.is_some())
 }
 
-/// All hashes referred to by any revision of any namespace.
+/// Hashes referenced by the retained revisions of the namespace being swept.
 ///
 /// # Errors
 /// Returns error if db query fails.
 pub async fn known_hashes<'a>(
+    keep_revs: &[i32],
     db: impl Acquire<'a, Database = Postgres>,
 ) -> Result<HashSet<[u8; 20]>> {
     Ok(sqlx::query!(
-        r#"SELECT DISTINCT blake2b AS "blake2b!" FROM objects WHERE blake2b IS NOT NULL"#
+        r#"
+        SELECT DISTINCT blake2b AS "blake2b!"
+        FROM objects
+        WHERE revision = ANY($1::int[]) AND blake2b IS NOT NULL
+        "#,
+        keep_revs
     )
     .map(|row| <[u8; 20]>::try_from(row.blake2b).expect("blake2b length"))
     .fetch(&mut *db.acquire().await?)

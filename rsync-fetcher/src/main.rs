@@ -8,7 +8,6 @@
 // Note: ensure that lock guards crossing await points does not overlap
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use eyre::{Context, Result, eyre};
 use futures::FutureExt;
@@ -67,8 +66,7 @@ async fn main() -> Result<()> {
 
     let s3 = build_operator(&s3_opts)?;
 
-    let timeout = (opts.timeout > 0).then(|| Duration::from_secs(opts.timeout));
-    let handshake = start_handshake(&opts.src, timeout).await?;
+    let handshake = start_handshake(&opts.src).await?;
     let mut conn = handshake.finalize(&rsync_opts.filters).await?;
 
     info!("fetching file list from rsync server.");

@@ -1,11 +1,11 @@
 mod db_required {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashSet};
 
     use futures::TryStreamExt;
     use sqlx::types::chrono::Utc;
     use sqlx::{Acquire, PgPool, Postgres};
 
-    use crate::pg::{hashes_to_remove_batch, mark_stale, remove_revisions};
+    use crate::pg::{hashes_to_remove_batch, known_hashes, mark_stale, remove_revisions};
     use rsync_core::metadata::Metadata;
     use rsync_core::pg::{
         RevisionStatus, change_revision_status, create_revision, ensure_repository,
@@ -192,6 +192,38 @@ WHERE repository in (SELECT id FROM repositories WHERE name = $1)
         );
         remove_revisions(&plan.stale_revs, &pool).await.unwrap();
         assert_revs(&revs[2..], &[Live, Partial], &ns, &pool).await;
+    }
+
+    #[sqlx::test(migrations = "../tests/migrations")]
+    async fn sweep_only_protects_hashes_in_the_selected_namespace(pool: PgPool) {
+        use RevisionStatus::*;
+        use std::time::UNIX_EPOCH;
+
+        let ns = generate_random_namespace();
+        let other = generate_random_namespace();
+        ensure_repository(&ns, &pool).await.unwrap();
+        ensure_repository(&other, &pool).await.unwrap();
+        let revs = create_by_plan(&[Live, Partial], &ns, &pool).await;
+        let unrelated = create_rev_live(&other, &pool).await;
+        for (rev, hash) in [(revs[0], 1), (revs[1], 2), (unrelated, 3)] {
+            insert_to_revision(
+                rev,
+                &[
+                    (
+                        b"file".to_vec(),
+                        Metadata::regular(1, UNIX_EPOCH, [hash; 20]),
+                    ),
+                    (b"dir".to_vec(), Metadata::directory(0, UNIX_EPOCH)),
+                ],
+                &pool,
+            )
+            .await;
+        }
+        let plan = mark_stale(&ns, 1, 1, &pool).await.unwrap();
+        assert_eq!(
+            known_hashes(&plan.keep_revs, &pool).await.unwrap(),
+            HashSet::from([[1; 20], [2; 20]])
+        );
     }
 
     #[sqlx::test(migrations = "../tests/migrations")]

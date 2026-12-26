@@ -13,7 +13,6 @@ use tokio::net::tcp::OwnedReadHalf;
 use tracing::{debug, error, info, warn};
 
 use crate::rsync::envelope::{EnvelopeRead, RsyncReadExt};
-use crate::rsync::idle_timeout::IdleTimeout;
 
 const XMIT_SAME_MODE: u8 = 1 << 1;
 const XMIT_SAME_NAME: u8 = 1 << 5;
@@ -58,7 +57,7 @@ impl Debug for FileEntry {
     }
 }
 
-impl EnvelopeRead<BufReader<IdleTimeout<OwnedReadHalf>>> {
+impl EnvelopeRead<BufReader<OwnedReadHalf>> {
     pub async fn recv_file_list(&mut self) -> Result<Vec<FileEntry>> {
         let mut list = vec![];
 
