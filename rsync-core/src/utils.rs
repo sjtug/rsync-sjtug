@@ -54,13 +54,12 @@ impl LowerHex for HexWrapper<'_> {
     }
 }
 
+/// Normalize an S3 prefix the way opendal normalizes keys, which it skips for batch deletes.
 #[allow(clippy::missing_errors_doc)]
 pub fn parse_ensure_end_slash(s: &str) -> Result<String, Infallible> {
-    Ok(if s.ends_with('/') {
-        s.to_string()
-    } else {
-        format!("{s}/")
-    })
+    Ok(s.split('/')
+        .filter(|part| !part.is_empty())
+        .fold(String::new(), |prefix, part| prefix + part + "/"))
 }
 
 /// Wrapper around `tokio::task::JoinHandle` that aborts the task when dropped.
@@ -92,5 +91,23 @@ impl<T> Future for AbortJoinHandle<T> {
 impl<T> Drop for AbortJoinHandle<T> {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ensure_end_slash;
+
+    #[test]
+    fn must_normalize_prefix() {
+        for (raw, expected) in [
+            ("", ""),
+            ("/", ""),
+            ("a", "a/"),
+            ("a/b/", "a/b/"),
+            ("/a//b", "a/b/"),
+        ] {
+            assert_eq!(parse_ensure_end_slash(raw).unwrap(), expected);
+        }
     }
 }

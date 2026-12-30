@@ -5,6 +5,7 @@ use blake2::Blake2b;
 use bytesize::ByteSize;
 use digest::Digest;
 use digest::consts::U20;
+use tokio::signal::unix::{SignalKind, signal};
 use tracing::warn;
 
 use rsync_core::utils::ToHex;
@@ -117,6 +118,17 @@ where
     E2: Into<eyre::Report> + Send + Sync + 'static,
 {
     t.map_err(Into::into)?.map_err(Into::into)
+}
+
+/// Wait for SIGTERM or SIGINT.
+pub async fn terminated() -> std::io::Result<()> {
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+    tokio::select! {
+        _ = sigterm.recv() => {}
+        _ = sigint.recv() => {}
+    }
+    Ok(())
 }
 
 /// Clean namespace name as a valid SQL table name.

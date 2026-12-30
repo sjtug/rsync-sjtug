@@ -1,7 +1,7 @@
 use blake2::Digest;
 use blake2::digest::consts::U8;
-use eyre::bail;
-use sqlx::PgConnection;
+use eyre::{WrapErr, bail};
+use sqlx::{Connection, PgConnection};
 
 pub struct PgLock {
     key: i64,
@@ -56,6 +56,23 @@ impl PgLock {
 }
 
 impl<C: AsMut<PgConnection>> PgLockGuard<'_, C> {
+    /// The connection that holds the lock.
+    ///
+    /// Postgres releases the lock when this connection dies, so anything that relies on the lock
+    /// must run here in order to fail with it.
+    #[allow(clippy::missing_panics_doc)]
+    pub fn conn(&mut self) -> &mut PgConnection {
+        self.conn.as_mut().expect("lock already unlocked").as_mut()
+    }
+
+    /// Check that the lock is still held.
+    ///
+    /// # Errors
+    /// Returns an error if the connection holding the lock is lost.
+    pub async fn check(&mut self) -> eyre::Result<()> {
+        self.conn().ping().await.context("lost namespace lock")
+    }
+
     /// Unlock the lock.
     ///
     /// # Errors
