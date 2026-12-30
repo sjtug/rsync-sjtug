@@ -9,8 +9,9 @@
 
 use std::sync::Arc;
 
-use eyre::{Context, Result, eyre};
+use eyre::{Context, Result, bail};
 use futures::FutureExt;
+use futures::future::FusedFuture;
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -108,10 +109,11 @@ async fn main() -> Result<()> {
     );
 
     let (pg_tx, pg_rx) = mpsc::channel(10240);
-    let insert_handle = tokio::spawn({
+    let mut insert_handle = tokio::spawn({
         let pool = pool.clone();
         async move { insert_task(revision, pg_rx, &*pool).await }
-    });
+    })
+    .fuse();
 
     // Start the transfer. The transfer model is basically the same as the original rsync impl.
     let TaskBuilders {
@@ -131,8 +133,8 @@ async fn main() -> Result<()> {
     info!(?stat, "transfer plan stat.");
     progress.set_length(stat.total_bytes);
     let transfer_items = Arc::new(transfer_items);
-    let transfer = async {
-        tokio::try_join!(
+    let sync = async {
+        let transferred = tokio::try_join!(
             AbortJoinHandle::new(tokio::spawn({
                 let transfer_items = transfer_items.clone();
                 async move { downloader.tasks(&transfer_items).await }
@@ -145,45 +147,59 @@ async fn main() -> Result<()> {
             .map(flatten_err),
             AbortJoinHandle::new(tokio::spawn(receiver.recv_task())).map(flatten_err),
             AbortJoinHandle::new(tokio::spawn(uploader.upload_tasks())).map(flatten_err),
-        )
-    };
-    let transferred = tokio::select! {
-        result = transfer => result,
-        result = terminated() => Err(result.map_or_else(Into::into, |()| eyre!("terminated by signal"))),
-    };
-
-    // Even if the transfer failed: GC can only find uploaded objects through their metadata. An
-    // insertion error comes first because it also fails the transfer.
-    info!("waiting for database insertion to finish.");
-    insert_handle.await??;
-    let ((), mut generator, mut receiver, ()) = transferred?;
-
-    progress.finalize().await?;
-    let missing = transfer_items.len().saturating_sub(receiver.received());
-    if missing > 0 {
-        warn!(
-            missing,
-            "server did not send some listed files; publishing without them."
         );
+
+        // Even if the transfer failed: GC can only find uploaded objects through their metadata. An
+        // insertion error comes first because it also fails the transfer.
+        info!("waiting for database insertion to finish.");
+        (&mut insert_handle).await??;
+        let ((), mut generator, mut receiver, ()) = transferred?;
+
+        progress.finalize().await?;
+        let missing = transfer_items.len().saturating_sub(receiver.received());
+        if missing > 0 {
+            warn!(
+                missing,
+                "server did not send some listed files; publishing without them."
+            );
+        }
+
+        info!("generating index for directory listing.");
+        analyse_objects(&mut db_conn).await?;
+        update_parent_ids(revision, &mut db_conn).await?;
+
+        info!("committing transfer.");
+        publish_revision(revision, ns_guard.conn())
+            .await
+            .context("failed to publish revision")?;
+
+        // Finalize rsync connection.
+        let stats = finalize(&mut *generator, &mut *receiver).await?;
+        info!(?stats, "transfer stats");
+
+        // Finalize db.
+        drop_fl_table(namespace, &mut db_conn).await?;
+        system_guard.unlock().await?;
+        ns_guard.unlock().await?;
+
+        Ok(())
+    };
+
+    // Tokio keeps its signal handlers installed for the life of the process.
+    // Keep listening through publication, final rsync statistics and unlock.
+    tokio::select! {
+        result = sync => result,
+        signal = terminated() => {
+            // Dropping sync stops the producers. Drain queued metadata unless
+            // another signal asks us to stop waiting for the database, too.
+            if !insert_handle.is_terminated() {
+                tokio::select! {
+                    flushed = insert_handle => flushed??,
+                    _ = terminated() => {}
+                }
+            }
+            signal?;
+            bail!("terminated by signal")
+        }
     }
-
-    info!("generating index for directory listing.");
-    analyse_objects(&mut db_conn).await?;
-    update_parent_ids(revision, &mut db_conn).await?;
-
-    info!("committing transfer.");
-    publish_revision(revision, ns_guard.conn())
-        .await
-        .context("failed to publish revision")?;
-
-    // Finalize rsync connection.
-    let stats = finalize(&mut *generator, &mut *receiver).await?;
-    info!(?stats, "transfer stats");
-
-    // Finalize db.
-    drop_fl_table(namespace, &mut db_conn).await?;
-    system_guard.unlock().await?;
-    ns_guard.unlock().await?;
-
-    Ok(())
 }
