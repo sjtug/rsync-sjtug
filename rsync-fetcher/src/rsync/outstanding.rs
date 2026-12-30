@@ -28,7 +28,7 @@ pub struct Outstanding {
 struct Queue {
     requests: VecDeque<Request>,
     receiving: bool,
-    /// Permits already returned for warnings that did not identify a request.
+    /// Permits already returned for messages that did not confirm a skip.
     credit: usize,
 }
 
@@ -103,12 +103,12 @@ impl Outstanding {
             return;
         }
         if let Some(request) = queue.requests.front()
-            && mentions(msg, &self.file_list[request.idx as usize].name_lossy())
+            && reports_skip(msg, &self.file_list[request.idx as usize].name_lossy())
         {
             self.discard_front(&mut queue);
         } else if queue.credit < queue.requests.len() {
-            // An unnamed warning may be the only answer. Let the generator make
-            // progress, but don't return the same permit again on confirmation.
+            // An unrecognized warning may be the only answer. Allow progress,
+            // but keep the request and basis until an index or phase confirms it.
             queue.credit += 1;
             self.permits.add_permits(1);
         }
@@ -136,10 +136,20 @@ impl Outstanding {
     }
 }
 
-/// Whether `msg` quotes a path that ends with `name`.
-fn mentions(msg: &str, name: &str) -> bool {
-    msg.match_indices(&format!("{name}\""))
-        .any(|(pos, _)| msg[..pos].ends_with(['"', '/']))
+/// Protocol 27 also uses FINFO for skips. A quoted name alone is not evidence
+/// that the sender skipped the file; only retire early for known diagnostics.
+fn reports_skip(msg: &str, name: &str) -> bool {
+    let msg = msg.strip_prefix("rsync: ").unwrap_or(msg);
+    let msg = msg.strip_prefix("[sender] ").unwrap_or(msg);
+    let Some((path, _)) = msg
+        .strip_prefix("send_files failed to open \"")
+        .or_else(|| msg.strip_prefix("file has vanished: \""))
+        .and_then(|rest| rest.split_once('"'))
+    else {
+        return false;
+    };
+    path.strip_suffix(name)
+        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
 }
 
 #[cfg(test)]
@@ -171,7 +181,7 @@ mod tests {
         }
         let left = || names.map(|name| outstanding.basis_path(name.as_bytes()).exists());
 
-        outstanding.warned(r#"send_files failed to open "/a" (in mod)"#);
+        outstanding.warned(r#"rsync: [sender] send_files failed to open "/a" (in mod)"#);
         assert_eq!(left(), [false, true, true, true]);
         outstanding.warned(r#"unrelated warning about "/ab" (in mod)"#);
         assert_eq!(left(), [false, true, true, true]);
@@ -186,6 +196,29 @@ mod tests {
         outstanding.finish_phase();
         assert_eq!(left(), [false, false, true, false]);
         assert_eq!(permits.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn info_quoting_a_requested_file_does_not_discard_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let permits = Arc::new(Semaphore::new(0));
+        let outstanding = Outstanding::new(
+            Arc::new(vec![FileEntry::regular("Release".into(), 1, UNIX_EPOCH, 0)]),
+            dir.path().into(),
+            permits.clone(),
+            ProgressDisplay::new(),
+        );
+        let basis = outstanding.basis_path(b"Release");
+        File::create(&basis).unwrap();
+        outstanding.pb.inc_basis(1);
+        outstanding.requested(0, true);
+
+        outstanding.warned(r#"processing "Release""#);
+        outstanding.warned(r#"rsync: [sender] send_files failed to open "/NotRelease""#);
+        assert!(basis.exists());
+        outstanding.answered(0).unwrap();
+        outstanding.finished();
+        assert_eq!(permits.available_permits(), 1);
     }
 
     #[tokio::test]
