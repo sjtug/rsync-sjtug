@@ -9,27 +9,29 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
-use eyre::Result;
+use eyre::{Context, Result, bail};
 use futures::FutureExt;
+use futures::future::FusedFuture;
 use sqlx::PgPool;
 use tokio::sync::mpsc;
-use tracing::info;
+use tracing::{info, warn};
 
 use rsync_core::logging::{LogFormat, LogTarget};
 use rsync_core::logging::{init_color_eyre, init_logger};
 use rsync_core::pg::{
-    RevisionStatus, change_revision_status, create_revision, ensure_repository, insert_task,
+    RevisionStatus, create_revision, ensure_repository, insert_task, publish_revision,
 };
 use rsync_core::pg_lock::PgLock;
 use rsync_core::s3::{S3Opts, build_operator};
+use rsync_core::utils::AbortJoinHandle;
 
 use crate::pg::{
-    analyse_objects, create_fl_table, drop_fl_table, insert_file_list_to_db, update_parent_ids,
+    analyse_objects, create_fl_table, drop_fl_table, insert_file_list_to_db, retire_newer_partials,
+    update_parent_ids,
 };
 use crate::plan::{diff_and_apply, matches_latest_live_revision};
 use crate::rsync::{TaskBuilders, finalize, start_handshake};
-use crate::utils::{flatten_err, plan_stat};
+use crate::utils::{flatten_err, plan_stat, terminated};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -46,9 +48,9 @@ mod utils;
 #[tokio::main]
 async fn main() -> Result<()> {
     init_color_eyre()?;
+    drop(dotenvy::dotenv());
     init_logger(LogTarget::Stderr, LogFormat::Human);
 
-    drop(dotenvy::dotenv());
     let (opts, rsync_opts) = opts::parse();
     let s3_opts = S3Opts::from(&opts);
     let namespace = &opts.namespace;
@@ -61,7 +63,7 @@ async fn main() -> Result<()> {
     // Exclusively lock namespace to ensure only one write operation(fetch, migrate, gc) is running
     // on the namespace.
     let ns_lock = PgLock::new_exclusive(namespace);
-    let ns_guard = ns_lock.lock(pool.acquire().await?).await?;
+    let mut ns_guard = ns_lock.lock(pool.acquire().await?).await?;
 
     let s3 = build_operator(&s3_opts)?;
 
@@ -81,6 +83,7 @@ async fn main() -> Result<()> {
             "file list matches latest live revision; skipping no-op revision creation."
         );
         let stats = conn.finish_empty_transfer().await;
+        retire_newer_partials(namespace, live_rev, ns_guard.conn()).await?;
         drop_fl_table(namespace, &mut db_conn).await?;
         system_guard.unlock().await?;
         ns_guard.unlock().await?;
@@ -93,7 +96,12 @@ async fn main() -> Result<()> {
     // 1. diff files to be transferred
     // 2. copy unchanged entries from live indices to partial index
     // 3. copy directories and symlinks from file list to partial index.
-    let (copied, transfer_items) = diff_and_apply(namespace, revision, &*pool).await?;
+    let (copied, mut transfer_items) = diff_and_apply(namespace, revision, &*pool).await?;
+    if opts.no_delta {
+        for item in &mut transfer_items {
+            item.blake2b = None;
+        }
+    }
     info!(
         downloads=%transfer_items.len(),
         copied,
@@ -101,10 +109,11 @@ async fn main() -> Result<()> {
     );
 
     let (pg_tx, pg_rx) = mpsc::channel(10240);
-    let insert_handle = tokio::spawn({
+    let mut insert_handle = tokio::spawn({
         let pool = pool.clone();
         async move { insert_task(revision, pg_rx, &*pool).await }
-    });
+    })
+    .fuse();
 
     // Start the transfer. The transfer model is basically the same as the original rsync impl.
     let TaskBuilders {
@@ -124,46 +133,73 @@ async fn main() -> Result<()> {
     info!(?stat, "transfer plan stat.");
     progress.set_length(stat.total_bytes);
     let transfer_items = Arc::new(transfer_items);
-    let ((), mut generator, mut receiver, ()) = tokio::try_join!(
-        tokio::spawn({
-            let transfer_items = transfer_items.clone();
-            async move { downloader.tasks(&transfer_items).await }
-        })
-        .map(flatten_err),
-        tokio::spawn({
-            let transfer_items = transfer_items.clone();
-            async move { generator.generate_task(&transfer_items).await }
-        })
-        .map(flatten_err),
-        tokio::spawn(receiver.recv_task()).map(flatten_err),
-        tokio::spawn(uploader.upload_tasks()).map(flatten_err),
-    )?;
-    progress.finalize().await?;
+    let sync = async {
+        let transferred = tokio::try_join!(
+            AbortJoinHandle::new(tokio::spawn({
+                let transfer_items = transfer_items.clone();
+                async move { downloader.tasks(&transfer_items).await }
+            }))
+            .map(flatten_err),
+            AbortJoinHandle::new(tokio::spawn({
+                let transfer_items = transfer_items.clone();
+                async move { generator.generate_task(&transfer_items).await }
+            }))
+            .map(flatten_err),
+            AbortJoinHandle::new(tokio::spawn(receiver.recv_task())).map(flatten_err),
+            AbortJoinHandle::new(tokio::spawn(uploader.upload_tasks())).map(flatten_err),
+        );
 
-    info!("waiting for database insertion to finish.");
-    insert_handle.await??;
+        // Even if the transfer failed: GC can only find uploaded objects through their metadata. An
+        // insertion error comes first because it also fails the transfer.
+        info!("waiting for database insertion to finish.");
+        (&mut insert_handle).await??;
+        let ((), mut generator, mut receiver, ()) = transferred?;
 
-    info!("generating index for directory listing.");
-    analyse_objects(&mut db_conn).await?;
-    update_parent_ids(revision, &mut db_conn).await?;
+        progress.finalize().await?;
+        let missing = transfer_items.len().saturating_sub(receiver.received());
+        if missing > 0 {
+            warn!(
+                missing,
+                "server did not send some listed files; publishing without them."
+            );
+        }
 
-    info!("committing transfer.");
-    change_revision_status(
-        revision,
-        RevisionStatus::Live,
-        Some(Utc::now()),
-        &mut db_conn,
-    )
-    .await?;
+        info!("generating index for directory listing.");
+        analyse_objects(&mut db_conn).await?;
+        update_parent_ids(revision, &mut db_conn).await?;
 
-    // Finalize rsync connection.
-    let stats = finalize(&mut *generator, &mut *receiver).await?;
-    info!(?stats, "transfer stats");
+        info!("committing transfer.");
+        publish_revision(revision, ns_guard.conn())
+            .await
+            .context("failed to publish revision")?;
 
-    // Finalize db.
-    drop_fl_table(namespace, &mut db_conn).await?;
-    system_guard.unlock().await?;
-    ns_guard.unlock().await?;
+        // Finalize rsync connection.
+        let stats = finalize(&mut *generator, &mut *receiver).await?;
+        info!(?stats, "transfer stats");
 
-    Ok(())
+        // Finalize db.
+        drop_fl_table(namespace, &mut db_conn).await?;
+        system_guard.unlock().await?;
+        ns_guard.unlock().await?;
+
+        Ok(())
+    };
+
+    // Tokio keeps its signal handlers installed for the life of the process.
+    // Keep listening through publication, final rsync statistics and unlock.
+    tokio::select! {
+        result = sync => result,
+        signal = terminated() => {
+            // Dropping sync stops the producers. Drain queued metadata unless
+            // another signal asks us to stop waiting for the database, too.
+            if !insert_handle.is_terminated() {
+                tokio::select! {
+                    flushed = insert_handle => flushed??,
+                    _ = terminated() => {}
+                }
+            }
+            signal?;
+            bail!("terminated by signal")
+        }
+    }
 }

@@ -71,10 +71,10 @@ pub struct LogOpts {
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, Document)]
 pub struct CacheOpts {
-    /// L1 cache size.
+    /// L1 cache size of each endpoint.
     #[doku(as = "String", example = "128MB")]
     pub l1_size: ByteSize,
-    /// L2 cache size.
+    /// L2 cache size of each endpoint.
     #[doku(as = "String", example = "1GB")]
     pub l2_size: ByteSize,
 }

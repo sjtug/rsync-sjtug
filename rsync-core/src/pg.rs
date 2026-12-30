@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use eyre::Result;
+use eyre::{Result, ensure};
 use futures::FutureExt;
 use itertools::multizip;
 use sqlx::types::chrono::{DateTime, Utc};
@@ -194,6 +194,33 @@ pub async fn create_revision_at<'a>(
     )
     .fetch_one(&mut *conn)
     .await?)
+}
+
+/// Make a partial revision live.
+///
+/// Must run on the connection holding the namespace lock. Otherwise GC may have deleted objects
+/// that this revision uses.
+#[instrument(skip(db))]
+pub async fn publish_revision<'a>(
+    revision: i32,
+    db: impl Acquire<'a, Database = Postgres>,
+) -> Result<()> {
+    let mut conn = db.acquire().await?;
+    let result = sqlx::query!(
+        r#"
+        UPDATE revisions
+        SET status = 'live', completed_at = now()
+        WHERE revision = $1 AND status = 'partial'
+        "#,
+        revision
+    )
+    .execute(&mut *conn)
+    .await?;
+    ensure!(
+        result.rows_affected() == 1,
+        "revision {revision} is no longer partial"
+    );
+    Ok(())
 }
 
 #[instrument(skip(db))]

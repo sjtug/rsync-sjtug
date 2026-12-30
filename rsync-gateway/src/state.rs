@@ -5,6 +5,7 @@ use arc_swap::ArcSwap;
 use eyre::Result;
 use futures::FutureExt;
 use sqlx::PgPool;
+use tokio::sync::Mutex;
 use tokio::time::interval;
 use tracing::{Instrument, info, info_span, warn};
 
@@ -88,20 +89,31 @@ pub async fn listen_for_updates(
             Err(e) => warn!(?e, "failed to get latest live revision"),
         })
     };
+    let refresh = {
+        // Otherwise a slow query could overwrite the result of a newer one.
+        let lock = Arc::new(Mutex::new(()));
+        let namespace = namespace.clone();
+        let pool = pool.clone();
+        move || {
+            let (lock, update_fn) = (lock.clone(), update_fn.clone());
+            let (namespace, pool) = (namespace.clone(), pool.clone());
+            async move {
+                let _guard = lock.lock().await;
+                update_fn(latest_live_revision(&namespace, &pool).await);
+            }
+        }
+    };
 
     listener
         .register(&namespace, {
             let namespace = namespace.clone();
-            let pool = pool.clone();
-            let update_fn = update_fn.clone();
+            let refresh = refresh.clone();
             Box::new(move |ev| {
                 {
-                    let pool = pool.clone();
-                    let update_fn = update_fn.clone();
-                    let namespace = namespace.clone();
+                    let refresh = refresh.clone();
                     async move {
                         info!(?ev, "received event, update active revision");
-                        (update_fn.clone())(latest_live_revision(&namespace, &pool).await);
+                        refresh().await;
                         Ok(())
                     }
                 }
@@ -115,14 +127,11 @@ pub async fn listen_for_updates(
         {
             let mut interval = interval(Duration::from_secs(update_interval));
             interval.reset(); // sleep for one period before first update
-            let update_fn = update_fn.clone();
-            let namespace = namespace.clone();
-            let pool = pool.clone();
             async move {
                 loop {
                     interval.tick().await;
                     info!("timed update triggered");
-                    (update_fn.clone())(latest_live_revision(&namespace, &pool).await);
+                    refresh().await;
                 }
             }
         }

@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::Duration;
 
 use eyre::{Report, Result, bail};
 use futures::TryStreamExt;
@@ -12,9 +12,12 @@ use serde::Deserialize;
 use sqlx::PgPool;
 use sqlx::postgres::PgListener;
 use tokio::sync::RwLock;
-use tracing::{debug, error};
+use tokio::time::sleep;
+use tracing::{debug, error, warn};
 
 use rsync_core::utils::AbortJoinHandle;
+
+const RESTART_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RevisionsChangeEvent {
@@ -34,18 +37,11 @@ impl RevisionsChangeListener {
         let inner = self.0.clone();
         let pool = pool.clone();
         AbortJoinHandle::new(tokio::spawn(async move {
-            // Panic if we crash 3 times in 10 seconds.
-            let mut err_queue: VecDeque<Instant> = VecDeque::with_capacity(3);
             loop {
                 if let Err(e) = inner.listen_task(&pool).await {
-                    if let Some(t) = err_queue.pop_front() {
-                        assert!(
-                            t.elapsed().as_secs() >= 10,
-                            "listener crashed 3 times in 10 seconds, exiting: {e}",
-                        );
-                    }
+                    // Revisions are also polled, so updates are only delayed.
                     error!("listen task crashed: {}, restarting", e);
-                    err_queue.push_back(Instant::now());
+                    sleep(RESTART_INTERVAL).await;
                 }
             }
         }))
@@ -100,7 +96,14 @@ impl RevisionsChangeListenerInner {
             .try_for_each_concurrent(None, |notification| async move {
                 let payload = notification.payload();
                 debug!(%payload, "received notification");
-                let ev: RevisionsChangeEvent = serde_json::from_str(payload)?;
+                let ev: RevisionsChangeEvent = match serde_json::from_str(payload) {
+                    Ok(ev) => ev,
+                    Err(e) => {
+                        // For example, the repository is null if it has just been deleted.
+                        warn!(%payload, %e, "ignored malformed notification");
+                        return Ok(());
+                    }
+                };
 
                 let callback_map = self.callback_map.read().await;
                 if let Some(callback) = callback_map.get(&ev.repository) {

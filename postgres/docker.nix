@@ -94,31 +94,65 @@ let
         exec su-exec postgres:postgres "$0" "$@"
       fi
 
+      # postgresql.conf hardcodes the default name.
+      cron_opt="cron.database_name=$POSTGRES_DB"
+
+      # Set up in a subdirectory, so that an interrupted setup starts over.
+      init="$PGDATA/.init"
       if [ ! -s "$PGDATA/PG_VERSION" ]; then
-        initdb -D "$PGDATA" --username="$POSTGRES_USER"
-        cat >> "$PGDATA/pg_hba.conf" <<'EOF'
+        if [ ! -e "$init/.ready" ] || [ ! -s "$init/PG_VERSION" ]; then
+          rm -rf "$init"
+          initdb -D "$init" --username="$POSTGRES_USER"
+          cat >> "$init/pg_hba.conf" <<'EOF'
       host    all             all             0.0.0.0/0               trust
       host    all             all             ::/0                    trust
       EOF
 
-        pg_ctl -D "$PGDATA" \
-          -o "-c listen_addresses= -c unix_socket_directories=$PGHOST" \
-          -w start
+          # initdb already creates the postgres database.
+          if [ "$POSTGRES_DB" != postgres ]; then
+            pg_ctl -D "$init" \
+              -o "-c listen_addresses= -c unix_socket_directories=$PGHOST" \
+              -w start
+            createdb --username="$POSTGRES_USER" "$POSTGRES_DB"
+            pg_ctl -D "$init" -m fast -w stop
+          fi
 
-        createdb --username="$POSTGRES_USER" "$POSTGRES_DB"
+          pg_ctl -D "$init" \
+            -o "-c config_file=/etc/postgresql/postgresql.conf -c $cron_opt -c listen_addresses= -c unix_socket_directories=$PGHOST" \
+            -w start
 
-        pg_ctl -D "$PGDATA" -m fast -w stop
+          bash /docker-entrypoint-initdb.d/setup.sh
 
-        pg_ctl -D "$PGDATA" \
-          -o "-c config_file=/etc/postgresql/postgresql.conf -c listen_addresses= -c unix_socket_directories=$PGHOST" \
-          -w start
+          pg_ctl -D "$init" -m fast -w stop
+          touch "$init/.ready"
+          sync
+        fi
 
-        bash /docker-entrypoint-initdb.d/setup.sh
+        # Resume a partial move. Only entries still in .init can collide with
+        # leftovers from an older attempt. Preserve them rather than wiping PGDATA.
+        backup=
+        for file in "$init"/*; do
+          [ "$file" != "$init/PG_VERSION" ] || continue
+          dest="$PGDATA/''${file##*/}"
+          if [ -e "$dest" ] || [ -L "$dest" ]; then
+            if [ -z "$backup" ]; then
+              backup=$(mktemp -d "$PGDATA/.incomplete.XXXXXXXX")
+              echo "Moving conflicting database files to $backup" >&2
+            fi
+            mv -- "$dest" "$backup/"
+          fi
+          mv -T -- "$file" "$dest"
+        done
+        # PG_VERSION must be last because it marks the setup as complete.
+        sync
+        mv -T -- "$init/PG_VERSION" "$PGDATA/PG_VERSION"
 
-        pg_ctl -D "$PGDATA" -m fast -w stop
+        # Only clean up our own staging directory, never an existing volume's .init.
+        rm -- "$init/.ready"
+        rmdir --ignore-fail-on-non-empty -- "$init"
       fi
 
-      exec postgres -D "$PGDATA" "$@"
+      exec postgres -D "$PGDATA" "$@" -c "$cron_opt"
     '';
   };
 in
@@ -193,6 +227,8 @@ nix2container.buildImage {
       }"
     ];
     ExposedPorts."5432/tcp" = { };
+    # SIGTERM waits for all clients to disconnect, which the gateway never does.
+    StopSignal = "SIGINT";
     User = "0";
     Volumes."/var/lib/postgresql/data" = { };
     WorkingDir = "/";

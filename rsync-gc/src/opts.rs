@@ -19,6 +19,12 @@ pub struct Opts {
     /// How many partial revisions to keep. Check `--help` for details.
     #[clap(short, long, default_value = "5")]
     pub partial: usize,
+    /// Also delete objects under the prefix that no revision refers to.
+    ///
+    /// Interrupted fetches can leave such objects behind. Only objects older than a day are deleted.
+    /// The prefix must not be shared with anything else.
+    #[clap(long)]
+    pub sweep: bool,
     /// S3 endpoint url.
     /// For specifying authentication, use environment variables:
     /// `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`
