@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE revisions\n        SET status = 'stale'\n        WHERE repository = (SELECT id FROM repositories WHERE name = $1)\n          AND status = 'partial'\n          AND revision > $2\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "57766b550e4db6f2625928fef9aa9c4521fe060697350e0a482b204d3bc26379"
+}

@@ -36,6 +36,7 @@ pub struct Uploader {
 
 pub struct UploadTask {
     pub idx: usize,
+    pub len: u64,
     pub blake2b_hash: [u8; 20],
     pub file: File,
 }
@@ -72,6 +73,7 @@ impl Uploader {
         while let Ok(task) = self.rx.recv_async().await {
             let UploadTask {
                 idx,
+                len,
                 blake2b_hash,
                 mut file,
             } = task;
@@ -99,7 +101,7 @@ impl Uploader {
             self.pb.dec_uploading(1);
 
             // Update metadata in pg.
-            self.update_metadata(idx, blake2b_hash).await?;
+            self.update_metadata(idx, len, blake2b_hash).await?;
         }
 
         debug!("upload task {} finished", id);
@@ -150,10 +152,12 @@ impl Uploader {
         Ok(())
     }
 
-    async fn update_metadata(&self, idx: usize, blake2b_hash: [u8; 20]) -> Result<()> {
+    async fn update_metadata(&self, idx: usize, len: u64, blake2b_hash: [u8; 20]) -> Result<()> {
         let entry = &self.file_list[idx];
         let metadata = Metadata {
-            len: entry.len,
+            // Not `entry.len`: if the file changed after it was listed, the row must match neither
+            // version, so that the next run fetches it again.
+            len,
             modify_time: entry.modify_time,
             extra: MetaExtra::Regular { blake2b_hash },
         };

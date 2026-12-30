@@ -14,7 +14,7 @@ use eyre::Result;
 use futures::FutureExt;
 use sqlx::PgPool;
 use tokio::sync::mpsc;
-use tracing::info;
+use tracing::{info, warn};
 
 use rsync_core::logging::{LogFormat, LogTarget};
 use rsync_core::logging::{init_color_eyre, init_logger};
@@ -25,7 +25,8 @@ use rsync_core::pg_lock::PgLock;
 use rsync_core::s3::{S3Opts, build_operator};
 
 use crate::pg::{
-    analyse_objects, create_fl_table, drop_fl_table, insert_file_list_to_db, update_parent_ids,
+    analyse_objects, create_fl_table, drop_fl_table, insert_file_list_to_db, retire_newer_partials,
+    update_parent_ids,
 };
 use crate::plan::{diff_and_apply, matches_latest_live_revision};
 use crate::rsync::{TaskBuilders, finalize, start_handshake};
@@ -81,6 +82,7 @@ async fn main() -> Result<()> {
             "file list matches latest live revision; skipping no-op revision creation."
         );
         let stats = conn.finish_empty_transfer().await;
+        retire_newer_partials(namespace, live_rev, &mut db_conn).await?;
         drop_fl_table(namespace, &mut db_conn).await?;
         system_guard.unlock().await?;
         ns_guard.unlock().await?;
@@ -93,7 +95,12 @@ async fn main() -> Result<()> {
     // 1. diff files to be transferred
     // 2. copy unchanged entries from live indices to partial index
     // 3. copy directories and symlinks from file list to partial index.
-    let (copied, transfer_items) = diff_and_apply(namespace, revision, &*pool).await?;
+    let (copied, mut transfer_items) = diff_and_apply(namespace, revision, &*pool).await?;
+    if opts.no_delta {
+        for item in &mut transfer_items {
+            item.blake2b = None;
+        }
+    }
     info!(
         downloads=%transfer_items.len(),
         copied,
@@ -139,6 +146,13 @@ async fn main() -> Result<()> {
         tokio::spawn(uploader.upload_tasks()).map(flatten_err),
     )?;
     progress.finalize().await?;
+    let missing = transfer_items.len().saturating_sub(receiver.received());
+    if missing > 0 {
+        warn!(
+            missing,
+            "server did not send some listed files; publishing without them."
+        );
+    }
 
     info!("waiting for database insertion to finish.");
     insert_handle.await??;
