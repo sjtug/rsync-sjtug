@@ -84,10 +84,12 @@ pub async fn main_handler(
         ));
     };
 
+    // The cache may be replaced after the revision is read, so entries must not outlive theirs.
+    let cache_key = [format!("{revision}/").as_bytes(), &path].concat();
     let query_start = Instant::now();
     let resolved = match cache
         .get_or_insert(
-            &path,
+            &cache_key,
             resolve(
                 namespace,
                 &path,

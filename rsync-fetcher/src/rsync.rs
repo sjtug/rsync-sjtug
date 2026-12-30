@@ -22,6 +22,7 @@ pub mod filter;
 mod generator;
 mod handshake;
 mod mux_conn;
+mod outstanding;
 mod progress_display;
 mod receiver;
 pub mod stats;

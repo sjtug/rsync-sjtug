@@ -133,6 +133,37 @@ pub async fn insert_file_list_to_db<'a>(
     Ok(())
 }
 
+/// Mark partial revisions newer than `live_rev` as stale.
+///
+/// GC only collects partials older than the latest live revision, so without a newer one they
+/// would be kept forever. The caller must hold the namespace write lock.
+#[instrument(skip(db))]
+pub async fn retire_newer_partials<'a>(
+    namespace: &str,
+    live_rev: i32,
+    db: impl Acquire<'a, Database = Postgres>,
+) -> Result<()> {
+    let mut conn = db.acquire().await?;
+    let result = sqlx::query!(
+        r#"
+        UPDATE revisions
+        SET status = 'stale'
+        WHERE repository = (SELECT id FROM repositories WHERE name = $1)
+          AND status = 'partial'
+          AND revision > $2
+        "#,
+        namespace,
+        live_rev
+    )
+    .execute(&mut *conn)
+    .await?;
+    let retired = result.rows_affected();
+    if retired > 0 {
+        info!(retired, "marked interrupted revisions as stale");
+    }
+    Ok(())
+}
+
 #[instrument(skip_all)]
 pub async fn analyse_objects<'a>(conn: impl Acquire<'a, Database = Postgres>) -> Result<()> {
     let mut conn = conn.acquire().await?;
@@ -159,10 +190,38 @@ mod tests {
     mod db_required {
         use sqlx::PgPool;
 
-        use rsync_core::pg::{FileType, RevisionStatus, create_revision, ensure_repository};
+        use chrono::Utc;
+        use rsync_core::pg::{
+            FileType, RevisionStatus, change_revision_status, create_revision, ensure_repository,
+        };
         use rsync_core::tests::generate_random_namespace;
 
-        use crate::pg::update_parent_ids;
+        use crate::pg::{retire_newer_partials, update_parent_ids};
+
+        #[sqlx::test(migrations = "../tests/migrations")]
+        async fn must_only_retire_newer_partials_in_namespace(pool: PgPool) {
+            use RevisionStatus::{Live, Partial, Stale};
+
+            let (ns, other) = (generate_random_namespace(), generate_random_namespace());
+            ensure_repository(&ns, &pool).await.unwrap();
+            ensure_repository(&other, &pool).await.unwrap();
+            let mut revs = vec![];
+            for name in [&ns, &ns, &ns, &other] {
+                revs.push(create_revision(name, Partial, &pool).await.unwrap());
+            }
+            change_revision_status(revs[1], Live, Some(Utc::now()), &pool)
+                .await
+                .unwrap();
+
+            retire_newer_partials(&ns, revs[1], &pool).await.unwrap();
+
+            let statuses: Vec<RevisionStatus> =
+                sqlx::query_scalar("SELECT status FROM revisions ORDER BY revision")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(statuses, [Partial, Live, Stale, Partial]);
+        }
 
         #[sqlx::test(migrations = "../tests/migrations")]
         async fn must_update_parent_ids(pool: PgPool) {
