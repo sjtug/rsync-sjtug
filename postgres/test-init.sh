@@ -3,8 +3,9 @@
 set -euo pipefail
 image=${1:?Usage: test-init.sh IMAGE}
 entrypoint=$(docker image inspect --format '{{index .Config.Entrypoint 0}}' "$image")
-docker run --rm -i --network none --entrypoint /bin/bash -e POSTGRES_DB=init_test \
-  "$image" -seu -- "$entrypoint" <<'TEST'
+for db in init_test postgres; do
+  docker run --rm -i --network none --entrypoint /bin/bash -e POSTGRES_DB="$db" \
+    "$image" -seu -- "$entrypoint" <<'TEST'
 entrypoint=$1
 cd "$PGDATA"
 boot() {
@@ -50,8 +51,12 @@ test ! -e .init
 test -f lost+found/keep
 test -f keep
 
-# A normal restart must reuse the published database.
+# A normal restart must not treat an unrelated .init as staging data.
+mkdir .init
+touch .init/keep
 boot
 test "$(sql 'SELECT value FROM sentinel')" = 42
 stop
+test -f .init/keep
 TEST
+done

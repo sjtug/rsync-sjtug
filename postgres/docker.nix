@@ -108,13 +108,14 @@ let
       host    all             all             ::/0                    trust
       EOF
 
-          pg_ctl -D "$init" \
-            -o "-c listen_addresses= -c unix_socket_directories=$PGHOST" \
-            -w start
-
-          createdb --username="$POSTGRES_USER" "$POSTGRES_DB"
-
-          pg_ctl -D "$init" -m fast -w stop
+          # initdb already creates the postgres database.
+          if [ "$POSTGRES_DB" != postgres ]; then
+            pg_ctl -D "$init" \
+              -o "-c listen_addresses= -c unix_socket_directories=$PGHOST" \
+              -w start
+            createdb --username="$POSTGRES_USER" "$POSTGRES_DB"
+            pg_ctl -D "$init" -m fast -w stop
+          fi
 
           pg_ctl -D "$init" \
             -o "-c config_file=/etc/postgresql/postgresql.conf -c $cron_opt -c listen_addresses= -c unix_socket_directories=$PGHOST" \
@@ -145,8 +146,11 @@ let
         # PG_VERSION must be last because it marks the setup as complete.
         sync
         mv -T -- "$init/PG_VERSION" "$PGDATA/PG_VERSION"
+
+        # Only clean up our own staging directory, never an existing volume's .init.
+        rm -- "$init/.ready"
+        rmdir --ignore-fail-on-non-empty -- "$init"
       fi
-      rm -rf "$init"
 
       exec postgres -D "$PGDATA" "$@" -c "$cron_opt"
     '';
