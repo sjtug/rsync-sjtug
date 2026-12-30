@@ -14,17 +14,15 @@ use tempfile::{TempDir, TempPath, tempfile_in};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, BufReader};
 use tokio::net::tcp::OwnedReadHalf;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tracing::{debug, info, instrument};
-
-use rsync_core::utils::ToHex;
 
 use crate::rsync::checksum::SumHead;
 use crate::rsync::envelope::EnvelopeRead;
 use crate::rsync::file_list::FileEntry;
+use crate::rsync::outstanding::Outstanding;
 use crate::rsync::progress_display::ProgressDisplay;
 use crate::rsync::uploader::UploadTask;
-use crate::utils::hash;
 
 pub struct Receiver {
     rx: EnvelopeRead<BufReader<OwnedReadHalf>>,
@@ -32,20 +30,19 @@ pub struct Receiver {
     file_list: Arc<Vec<FileEntry>>,
     seed: i32,
     basis_dir: TempDir,
-    permits: Arc<Semaphore>,
+    outstanding: Arc<Outstanding>,
+    received: usize,
     pb: ProgressDisplay,
 }
 
 impl Receiver {
-    // We are fine with this because it's a private constructor.
-    #[allow(clippy::too_many_arguments)]
     pub const fn new(
         rx: EnvelopeRead<BufReader<OwnedReadHalf>>,
         upload_tx: flume::Sender<UploadTask>,
         file_list: Arc<Vec<FileEntry>>,
         seed: i32,
         basis_dir: TempDir,
-        permits: Arc<Semaphore>,
+        outstanding: Arc<Outstanding>,
         pb: ProgressDisplay,
     ) -> Self {
         Self {
@@ -54,9 +51,15 @@ impl Receiver {
             file_list,
             seed,
             basis_dir,
-            permits,
+            outstanding,
+            received: 0,
             pb,
         }
+    }
+
+    /// Number of files received so far.
+    pub const fn received(&self) -> usize {
+        self.received
     }
 }
 
@@ -88,6 +91,7 @@ enum IOChunk {
 #[derive(Debug)]
 struct RecvResult {
     target_file: File,
+    len: u64,
     blake2b_hash: [u8; 20],
 }
 
@@ -129,6 +133,7 @@ impl Receiver {
             let idx = self.read_i32_le().await?;
 
             if idx == -1 {
+                self.outstanding.finish_phase();
                 if phase == 0 {
                     phase += 1;
                     info!("recv file phase {}", phase);
@@ -137,10 +142,10 @@ impl Receiver {
                 break;
             }
 
-            // Intended sign loss.
-            #[allow(clippy::cast_sign_loss)]
-            let idx = idx as usize;
-            self.recv_file(idx).await?;
+            #[allow(clippy::cast_sign_loss)] // intended
+            let idx = idx as u32;
+            self.outstanding.answered(idx)?;
+            self.recv_file(idx as usize).await?;
         }
 
         info!("recv finish");
@@ -160,18 +165,19 @@ impl Receiver {
         // Receive file data.
         let RecvResult {
             target_file,
+            len,
             blake2b_hash,
         } = self.recv_data(basis_file).await?;
 
-        // Release permit.
-        self.permits.add_permits(1);
-        self.pb.dec_pending(1);
+        self.outstanding.finished();
+        self.received += 1;
 
         self.upload_tx
             .as_ref()
             .expect("task can be run only once")
             .send_async(UploadTask {
                 idx,
+                len,
                 blake2b_hash,
                 file: fs::File::from_std(target_file),
             })
@@ -182,10 +188,7 @@ impl Receiver {
     }
 
     fn try_get_basis_file(&self, path: &[u8]) -> Result<Option<BasisFile>> {
-        let basis_path = self
-            .basis_dir
-            .path()
-            .join(format!("{:x}", hash(path).as_hex()));
+        let basis_path = self.outstanding.basis_path(path);
         match File::open(&basis_path) {
             Ok(file) => Ok(Some(BasisFile {
                 _path: TempPath::try_from_path(basis_path)?,
@@ -291,15 +294,17 @@ impl Receiver {
         ensure!(md4 == remote_md4, "checksum mismatch");
 
         // A debug log anyway.
+        let len = transferred + copied;
         #[allow(clippy::cast_precision_loss)]
-        let (transferred, total) = (transferred as f64, (transferred + copied) as f64);
-        debug!(ratio = transferred / total, "transfer ratio");
+        let ratio = transferred as f64 / len as f64;
+        debug!(ratio, "transfer ratio");
 
         // No need to set perms because we'll upload it to s3.
 
         target_file.seek(SeekFrom::Start(0))?;
         Ok(RecvResult {
             target_file,
+            len,
             blake2b_hash: blake2b,
         })
     }

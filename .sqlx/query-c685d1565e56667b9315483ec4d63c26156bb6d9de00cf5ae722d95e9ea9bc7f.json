@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE revisions\n        SET status = 'live', completed_at = now()\n        WHERE revision = $1 AND status = 'partial'\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c685d1565e56667b9315483ec4d63c26156bb6d9de00cf5ae722d95e9ea9bc7f"
+}

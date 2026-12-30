@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use actix_web::Responder;
 use actix_web::web::Data;
 use eyre::Result;
@@ -5,6 +7,8 @@ use metrics::{Unit, describe_counter, describe_histogram, set_global_recorder};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use metrics_tracing_context::TracingContextLayer;
 use metrics_util::layers::Layer;
+
+const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
 
 pub const COUNTER_L1_HIT: &str = "cache_l1_hit";
 pub const COUNTER_L2_HIT: &str = "cache_l2_hit";
@@ -63,6 +67,18 @@ pub fn init_metrics() -> Result<PrometheusHandle> {
 
     let traced_recorder = TracingContextLayer::only_allow(ALLOWED_NAMESPACES).layer(recorder);
     set_global_recorder(traced_recorder)?;
+
+    // Otherwise samples pile up until the next scrape.
+    tokio::spawn({
+        let handle = handle.clone();
+        async move {
+            let mut interval = tokio::time::interval(UPKEEP_INTERVAL);
+            loop {
+                interval.tick().await;
+                handle.run_upkeep();
+            }
+        }
+    });
 
     Ok(handle)
 }

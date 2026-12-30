@@ -14,6 +14,8 @@ use crate::pg::{Entry, entry_of_path};
 
 /// Max allowed symlink lookup depth. Same as linux.
 pub const MAX_SYMLINK_LOOKUP: usize = 40;
+/// Max allowed path length. Same as rsync.
+pub const MAX_PATH_LEN: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub enum Target {
@@ -121,6 +123,13 @@ pub async fn realpath<'a>(
     revision: i32,
     db: impl Acquire<'a, Database = Postgres>,
 ) -> Result<Target, RealpathError> {
+    // Each component costs a query.
+    if path.len() > MAX_PATH_LEN {
+        return Err(RealpathError::Resolve(ResolveError::Broken {
+            trace: vec!["path too long".to_string()],
+        }));
+    }
+
     let mut conn = db.acquire().await.map_err(|e| eyre!(e))?;
 
     // Explain trace.

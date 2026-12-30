@@ -11,9 +11,10 @@ use actix_web::web::Data;
 use actix_web::{App, HttpServer, web};
 use actix_web_lab::middleware::NormalizePath;
 use clap::Parser;
-use eyre::Result;
+use eyre::{Result, bail};
 use sqlx::PgPool;
-use tracing::{error, info, warn};
+use sqlx::postgres::PgConnectOptions;
+use tracing::{info, warn};
 use tracing_actix_web::TracingLogger;
 
 use rsync_core::logging::{LogFormat, LogTarget};
@@ -69,7 +70,17 @@ pub async fn main() -> Result<()> {
     logger_handle.set_target_format(cfg.log.target.clone(), cfg.log.format);
     validate_config(&cfg)?;
 
-    info!(?cfg, "Loaded config");
+    let database: PgConnectOptions = cfg.database_url.parse()?;
+    info!(
+        cfg = ?Config { database_url: "<hidden>".into(), ..cfg.clone() },
+        database = %format_args!(
+            "{}@{}/{}",
+            database.get_username(),
+            database.get_host(),
+            database.get_database().unwrap_or_default()
+        ),
+        "Loaded config"
+    );
 
     let pool = PgPool::connect(&cfg.database_url).await?;
     // Shared lock table structure to prevent schema changes.
@@ -95,7 +106,7 @@ pub async fn main() -> Result<()> {
     }
     tokio::select! {
         result = listener_handle => {
-            error!(?result, "Listener exited");
+            bail!("listener exited: {result:?}");
         }
         result = server.run() => {
             warn!(?result, "Server exited");

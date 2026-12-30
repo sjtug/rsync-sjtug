@@ -41,7 +41,8 @@ impl Resolved {
             Self::Directory { entries } => {
                 if !req_path.ends_with(b"/") {
                     let raw_cwd = full_path.rsplit_once('/').map_or(full_path, |(_, cwd)| cwd);
-                    return Either::Right(Redirect::to(format!("{raw_cwd}/")));
+                    // Without `./`, a colon in the name would turn it into a URL scheme.
+                    return Either::Right(Redirect::to(format!("./{raw_cwd}/")));
                 }
                 let orig_entries = entries.iter().filter(|entry| entry.filename != b".");
                 let parent_entry = ListingEntry {
